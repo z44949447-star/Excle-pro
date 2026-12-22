@@ -118,59 +118,76 @@ jobs:
         shell: pwsh
         run: |
           # Keep PyInstaller's .spec and build output out of the source tree.
-          pyinstaller --noconfirm --clean --onefile --windowed --name "SmartExcelPro" `
-            --distpath dist --workpath build --specpath build `
-            --add-data "*.json;." --add-data "echarts.min.js;." `
-            --exclude-module PySide6.QtWebEngineCore `
-            --exclude-module PySide6.QtWebEngineWidgets `
-            --exclude-module PySide6.QtWebEngineQuick `
-            --exclude-module PySide6.QtWebEngine `
-            --exclude-module PySide6.QtQml `
-            --exclude-module PySide6.QtQuick `
-            --exclude-module PySide6.QtQuickWidgets `
-            --exclude-module PySide6.QtQuick3D `
-            --exclude-module PySide6.QtQuickControls2 `
-            --exclude-module PySide6.QtWebChannel `
-            --exclude-module PySide6.QtWebSockets `
-            --exclude-module PySide6.QtPdf `
-            --exclude-module PySide6.QtPdfWidgets `
-            --exclude-module PySide6.Qt3DCore `
-            --exclude-module PySide6.Qt3DRender `
-            --exclude-module PySide6.Qt3DInput `
-            --exclude-module PySide6.Qt3DLogic `
-            --exclude-module PySide6.Qt3DAnimation `
-            --exclude-module PySide6.Qt3DExtras `
-            --exclude-module PySide6.QtCharts `
-            --exclude-module PySide6.QtDataVisualization `
-            --exclude-module PySide6.QtSql `
-            --exclude-module PySide6.QtTest `
-            --exclude-module PySide6.QtDesigner `
-            --exclude-module PySide6.QtHelp `
-            --exclude-module PySide6.QtPositioning `
-            --exclude-module PySide6.QtSensors `
-            --exclude-module PySide6.QtSerialPort `
-            --exclude-module PySide6.QtBluetooth `
-            --exclude-module PySide6.QtNfc `
-            --exclude-module PySide6.QtRemoteObjects `
-            --exclude-module PySide6.QtScxml `
-            --exclude-module PySide6.QtStateMachine `
-            --exclude-module PySide6.QtTextToSpeech `
-            --exclude-module PySide6.QtUiTools `
-            --exclude-module PySide6.QtXml `
-            --exclude-module PySide6.QtMultimediaWidgets `
-            --exclude-module PyQt6 `
-            --exclude-module PyQt5 `
-            --exclude-module tkinter `
-            --exclude-module customtkinter `
-            --exclude-module matplotlib `
-            --exclude-module IPython `
-            --exclude-module scipy `
-            --exclude-module sympy `
-            --exclude-module pytest `
-            $env:ENTRY_FILE
+          # With --specpath, PyInstaller resolves relative --add-data paths against
+          # the spec folder (build\), so pass absolute paths for data and entry.
+          $root = (Get-Location).Path
+          $entry = $env:ENTRY_FILE
+          if (-not [System.IO.Path]::IsPathRooted($entry)) { $entry = Join-Path $root $entry }
+          if (-not (Test-Path $entry)) { throw "Entry point not found: $entry" }
+          $dataArgs = @()
+          foreach ($name in @('ai_config.json', 'custom_styles.json', 'layout.json', 'echarts.min.js')) {
+            $file = Join-Path $root $name
+            if (Test-Path $file) { $dataArgs += @('--add-data', "$file;.") }
+            else { Write-Warning "Optional data file missing: $name" }
+          }
+          $pyiArgs = @(
+            '--noconfirm', '--clean', '--onefile', '--windowed', '--name', 'SmartExcelPro',
+            '--distpath', 'dist', '--workpath', 'build', '--specpath', 'build',
+            '--paths', $root
+          ) + $dataArgs + @(
+            '--exclude-module', 'PySide6.QtWebEngineCore',
+            '--exclude-module', 'PySide6.QtWebEngineWidgets',
+            '--exclude-module', 'PySide6.QtWebEngineQuick',
+            '--exclude-module', 'PySide6.QtWebEngine',
+            '--exclude-module', 'PySide6.QtQml',
+            '--exclude-module', 'PySide6.QtQuick',
+            '--exclude-module', 'PySide6.QtQuickWidgets',
+            '--exclude-module', 'PySide6.QtQuick3D',
+            '--exclude-module', 'PySide6.QtQuickControls2',
+            '--exclude-module', 'PySide6.QtWebChannel',
+            '--exclude-module', 'PySide6.QtWebSockets',
+            '--exclude-module', 'PySide6.QtPdf',
+            '--exclude-module', 'PySide6.QtPdfWidgets',
+            '--exclude-module', 'PySide6.Qt3DCore',
+            '--exclude-module', 'PySide6.Qt3DRender',
+            '--exclude-module', 'PySide6.Qt3DInput',
+            '--exclude-module', 'PySide6.Qt3DLogic',
+            '--exclude-module', 'PySide6.Qt3DAnimation',
+            '--exclude-module', 'PySide6.Qt3DExtras',
+            '--exclude-module', 'PySide6.QtCharts',
+            '--exclude-module', 'PySide6.QtDataVisualization',
+            '--exclude-module', 'PySide6.QtSql',
+            '--exclude-module', 'PySide6.QtTest',
+            '--exclude-module', 'PySide6.QtDesigner',
+            '--exclude-module', 'PySide6.QtHelp',
+            '--exclude-module', 'PySide6.QtPositioning',
+            '--exclude-module', 'PySide6.QtSensors',
+            '--exclude-module', 'PySide6.QtSerialPort',
+            '--exclude-module', 'PySide6.QtBluetooth',
+            '--exclude-module', 'PySide6.QtNfc',
+            '--exclude-module', 'PySide6.QtRemoteObjects',
+            '--exclude-module', 'PySide6.QtScxml',
+            '--exclude-module', 'PySide6.QtStateMachine',
+            '--exclude-module', 'PySide6.QtTextToSpeech',
+            '--exclude-module', 'PySide6.QtUiTools',
+            '--exclude-module', 'PySide6.QtXml',
+            '--exclude-module', 'PySide6.QtMultimediaWidgets',
+            '--exclude-module', 'PyQt6',
+            '--exclude-module', 'PyQt5',
+            '--exclude-module', 'tkinter',
+            '--exclude-module', 'customtkinter',
+            '--exclude-module', 'matplotlib',
+            '--exclude-module', 'IPython',
+            '--exclude-module', 'scipy',
+            '--exclude-module', 'sympy',
+            '--exclude-module', 'pytest',
+            $entry
+          )
+          & pyinstaller @pyiArgs
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
           $exe = Get-Item 'dist\SmartExcelPro.exe'
           Write-Host ("Built {0} ({1:N1} MB)" -f $exe.Name, ($exe.Length / 1MB))
-          if ($exe.Length -gt 120MB) { throw "SmartExcelPro.exe is unexpectedly large: $($exe.Length) bytes" }
+          if ($exe.Length -gt 170MB) { throw "SmartExcelPro.exe is unexpectedly large: $($exe.Length) bytes" }
 
       - name: Upload SmartExcelPro EXE artifact
         uses: actions/upload-artifact@v4

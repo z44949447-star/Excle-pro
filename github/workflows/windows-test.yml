@@ -1,0 +1,50 @@
+name: Windows Test, Screenshot & Build EXE
+
+on: [push, pull_request]
+
+jobs:
+  build-and-test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller pyautogui pillow pandas openpyxl xlsxwriter PySide6 PyQt6 customtkinter
+          if (Test-Path requirements.txt) { pip install -r requirements.txt }
+
+      - name: Detect entry file, run GUI and capture screenshot
+        shell: powershell
+        run: |
+          $entry = @("main.py", "app.py", "run.py", "gui.py", "excel_pro.py") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $entry) {
+            $entry = (Get-ChildItem -Filter *.py | Select-String -Pattern "__main__" | Select-Object -First 1).Filename
+          }
+          echo "ENTRY_FILE=$entry" >> $env:GITHUB_ENV
+          Start-Process python -ArgumentList $entry
+          Start-Sleep -Seconds 6
+          python -c "import pyautogui; pyautogui.screenshot('screenshot.png')"
+
+      - name: Upload GUI screenshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-gui-screenshot
+          path: screenshot.png
+
+      - name: Build standalone Windows EXE
+        shell: powershell
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --name "SmartExcelPro" --add-data "*.json;." $env:ENTRY_FILE
+
+      - name: Upload SmartExcelPro EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartExcelPro-EXE
+          path: dist/SmartExcelPro.exe

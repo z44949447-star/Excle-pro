@@ -409,6 +409,11 @@ Strict Identity & Isolation Rules:
 4. استخدم النطاقات (مثل "A2:F31") في "fill" و"borders" و"align" بدلاً من تكرارها لكل خلية!
 """
     core_tools = core_tools.replace("[[FENCE]]", _FENCE)
+    try:
+        from ai_tool_registry import build_registry_prompt_section
+        registry_section = build_registry_prompt_section(lang)
+    except Exception:
+        registry_section = ""
 
     return (
         strict_mode_note
@@ -416,6 +421,7 @@ Strict Identity & Isolation Rules:
         + image_rules
         + core_tools
         + reg_block
+        + registry_section
         + f"""
 الدوال الـ {formulas_cnt} المدعومة في formulas_engine.py (استخدم الاسم الفعال عند الإدراج):
 {formulas_txt}
@@ -428,23 +434,10 @@ Strict Identity & Isolation Rules:
 # القسم 2: المدقق المسبق قبل التنفيذ (Pre-Flight Validator)
 # ==============================================================================
 
-_KNOWN_ACTIONS = set({
-    "select", "write", "write_table", "bold", "italic", "underline", "strike", "font",
-    "fill", "gradient", "text_color", "align", "borders", "merge",
-    "table_style", "autofill", "comment", "dropdown", "cond_format",
-    "add_sheet", "insert_row", "delete_row", "insert_col", "delete_col",
-    "sort", "filter", "clear_filter", "autofit", "freeze_top",
-    "set_col_width", "set_row_height", "set_theme", "set_rtl",
-    "clear", "clear_content", "clear_formatting", "clear_all", "clear_sheet",
-    "generate_image", "goose_run", "call_editor_tool",
-    "sheet_background", "floating_image", "tab_color", "rename_sheet",
-    "switch_sheet", "delete_sheet", "hide_row", "hide_col", "unhide_all",
-    "set_gridlines", "set_headers", "set_zoom", "fullscreen", "replace_text",
-    "application_feature", "feature_info", "twin_radar", "radar", "twin_radar_toggle",
-    "remove_duplicates", "split_col", "hyperlink", "number_format",
-    "audit_data", "toggle_kpi_bar", "undo", "redo", "inspect_sheet_visual",
-    "duckdb_query", "sql_query",
-})
+# قائمة أسماء الأوامر تأتي من السجل الموحد (ai_tool_registry) كمصدر واحد،
+# وتضاف إليها الأدوات الديناميكية المسجلة عبر @ai_tool عند التشغيل.
+from ai_tool_registry import all_builtin_action_names as _all_builtin_action_names
+_KNOWN_ACTIONS = set(_all_builtin_action_names())
 
 # Only actions that address a specific cell need a cell reference. Formatting
 # and clearing actions that omit a cell apply to the current selection.
@@ -587,6 +580,22 @@ def validate_and_fix_actions(
                 continue
             if "query" in fixed:
                 fixed["query"] = str(fixed["query"])[:1000]
+
+        if kind == "read_range":
+            raw_cell = fixed.get("cell") or fixed.get("range")
+            norm_cell = _normalize_cell_ref(raw_cell, allow_range=True) if raw_cell else None
+            if not norm_cell:
+                warnings.append(f"تم تجاهل read_range لعدم وجود نطاق خلايا صالح: {raw_cell}")
+                continue
+            mode = str(fixed.get("mode", "both")).strip().lower()
+            fixed = {
+                "action": kind,
+                "cell": norm_cell,
+                "mode": mode if mode in ("values", "formulas", "both") else "both",
+            }
+        elif kind in ("app_state", "list_ai_tools"):
+            for extra_key in [k for k in fixed if k != "action"]:
+                fixed.pop(extra_key, None)
 
         if kind == "call_editor_tool":
             m_name = str(fixed.get("method", "")).strip()

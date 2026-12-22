@@ -99,6 +99,17 @@ def register_ai_tool(
         "params": dict(params or {}),
         "handler": handler,
     }
+    try:
+        from ai_tool_registry import register_tool
+        register_tool(
+            key,
+            _REGISTERED_TOOLS[key]["description"],
+            _REGISTERED_TOOLS[key]["params"],
+            handler if callable(handler) else None,
+            source="plugin",
+        )
+    except Exception:
+        pass
 
 
 def ai_tool(name: str, description: str, params: dict[str, str] | None = None):
@@ -1048,7 +1059,8 @@ class SheetAutomationRunner:
                     self.timer.start(self.STEP_DELAY_MS)
             if name in ("application_feature", "add_sheet", "switch_sheet", "delete_sheet", "duckdb_query", "sql_query"):
                 self._target_table = self.editor.current_table()
-            if name not in ("feature_info", "select", "audit_data", "inspect_sheet_visual"):
+            from ai_tool_registry import is_read_action
+            if name not in ("feature_info", "select", "audit_data", "inspect_sheet_visual") and not is_read_action(name):
                 self.editor.is_modified = True
                 if hasattr(self.editor, "_notify_state_changed"):
                     self.editor._notify_state_changed()
@@ -1111,6 +1123,10 @@ class SheetAutomationRunner:
         if t is None:
             return
         kind = str(act.get("action", "")).lower()
+
+        from ai_tool_registry import handle_ai_action
+        if handle_ai_action(ed, act):
+            return
 
         tool_info = _REGISTERED_TOOLS.get(kind)
         if tool_info and callable(tool_info.get("handler")):

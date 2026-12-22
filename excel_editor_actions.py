@@ -111,7 +111,9 @@ def _shift_formula_refs(formula: str, d_row: int, d_col: int) -> str:
 
 
 def _parse_clean_float(text: str) -> float | None:
-    s = str(text or "").strip()
+    raw = str(text or "").strip()
+    is_percent = raw.endswith("%")
+    s = raw
     for tok in (",", "ر.س", "SAR", "USD", "$", "%", "€", "£"):
         s = s.replace(tok, "")
     s = s.strip()
@@ -119,7 +121,9 @@ def _parse_clean_float(text: str) -> float | None:
         return None
     try:
         v = float(s)
-        return v if math.isfinite(v) else None
+        if not math.isfinite(v):
+            return None
+        return v / 100.0 if is_percent else v
     except ValueError:
         return None
 
@@ -2349,6 +2353,23 @@ class ExcelActionsMixin:
                 self.file_name_badge.setText(os.path.basename(saved_path))
             self._notify_state_changed()
             return True
+        except PermissionError:
+            ar = (self.lang == "ar")
+            QMessageBox.warning(
+                self,
+                "تعذر الحفظ" if ar else "Cannot Save",
+                "تعذر حفظ الملف لأنه مفتوح في برنامج Excel أو غير قابل للكتابة. أغلق الملف ثم أعد المحاولة."
+                if ar else "The file is open in Excel or is read-only. Close it and try again.",
+            )
+            return False
+        except OSError as e:
+            ar = (self.lang == "ar")
+            QMessageBox.warning(
+                self,
+                "تعذر الحفظ" if ar else "Cannot Save",
+                ("تعذر حفظ الملف: " if ar else "Could not save the file: ") + str(e),
+            )
+            return False
         except Exception as e:
             QMessageBox.critical(self, "Save Error", str(e))
             return False
@@ -2374,6 +2395,14 @@ class ExcelActionsMixin:
             if hasattr(self, "file_name_badge"):
                 self.file_name_badge.setText(os.path.basename(path))
             self._on_sheet_changed()
+        except PermissionError:
+            ar = (self.lang == "ar")
+            QMessageBox.warning(
+                self,
+                "تعذر الفتح" if ar else "Cannot Open",
+                "تعذر فتح الملف لأنه قيد الاستخدام أو لا توجد صلاحية للقراءة."
+                if ar else "The file is in use or cannot be read. Close it and try again.",
+            )
         except Exception as e:
             QMessageBox.critical(self, "Open Error", str(e))
             if self.sheets_tabs.count() == 0:

@@ -8,7 +8,7 @@ formulas_engine.py
 """
 
 import datetime
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal, ROUND_HALF_UP, ROUND_UP, localcontext
 import json
 import math
 import os
@@ -38,6 +38,7 @@ FUNCTION_SPECS: list[dict[str, str]] = [
 
     {"id": "AVERAGE", "ar": "متوسط", "cat_ar": "الإحصاء", "cat_en": "Statistics", "args": "A1:A10", "desc_ar": "المتوسط الحسابي للأرقام", "desc_en": "Average of numbers"},
     {"id": "COUNT", "ar": "عدد", "cat_ar": "الإحصاء", "cat_en": "Statistics", "args": "A1:A10", "desc_ar": "عد الخلايا التي تحتوي أرقاماً", "desc_en": "Count numeric cells"},
+    {"id": "COUNTA", "ar": "عد_غير_فارغ", "cat_ar": "الإحصاء", "cat_en": "Statistics", "args": "A1:A10", "desc_ar": "عد الخلايا غير الفارغة", "desc_en": "Count non-empty cells"},
     {"id": "MAX", "ar": "أكبر", "cat_ar": "الإحصاء", "cat_en": "Statistics", "args": "A1:A10", "desc_ar": "إيجاد أكبر قيمة رقمية", "desc_en": "Maximum value"},
     {"id": "MIN", "ar": "أصغر", "cat_ar": "الإحصاء", "cat_en": "Statistics", "args": "A1:A10", "desc_ar": "إيجاد أصغر قيمة رقمية", "desc_en": "Minimum value"},
     {"id": "MEDIAN", "ar": "وسيط", "cat_ar": "الإحصاء", "cat_en": "Statistics", "args": "A1:A10", "desc_ar": "الوسيط الإحصائي للقيم", "desc_en": "Median value"},
@@ -45,6 +46,7 @@ FUNCTION_SPECS: list[dict[str, str]] = [
 
     {"id": "CONCATENATE", "ar": "دمج نص", "cat_ar": "النصوص", "cat_en": "Text", "args": "A1, \" \", B1", "desc_ar": "دمج عدة نصوص في نص واحد", "desc_en": "Join text strings"},
     {"id": "LEN", "ar": "طول النص", "cat_ar": "النصوص", "cat_en": "Text", "args": "A1", "desc_ar": "حساب عدد الأحرف في النص", "desc_en": "Length of text"},
+    {"id": "VALUE", "ar": "قيمة", "cat_ar": "النصوص", "cat_en": "Text", "args": "A1", "desc_ar": "تحويل النص إلى رقم", "desc_en": "Convert text to number"},
     {"id": "RIGHT", "ar": "استخرج يمين", "cat_ar": "النصوص", "cat_en": "Text", "args": "A1, 3", "desc_ar": "استخراج أحرف من نهاية النص", "desc_en": "Right characters"},
     {"id": "LEFT", "ar": "استخرج يسار", "cat_ar": "النصوص", "cat_en": "Text", "args": "A1, 3", "desc_ar": "استخراج أحرف من بداية النص", "desc_en": "Left characters"},
     {"id": "MID", "ar": "استخرج وسط", "cat_ar": "النصوص", "cat_en": "Text", "args": "A1, 2, 4", "desc_ar": "استخراج جزء من وسط النص", "desc_en": "Middle characters"},
@@ -1072,7 +1074,8 @@ class FormulaEngine:
             return args[idx]
 
         if key == "SUM":
-            return sum(self._expand_numeric_values(present))
+            # fsum keeps exact cents and avoids accumulated binary float error.
+            return math.fsum(self._expand_numeric_values(present))
         if key == "MINUS":
             return _to_float(_req(0)) - _to_float(_req(1))
         if key == "MULTIPLY":
@@ -1121,9 +1124,13 @@ class FormulaEngine:
             nums = self._expand_numeric_values(present)
             if not nums:
                 raise _FormulaEvalError("#DIV/0!", "النطاق لا يحتوي أرقاماً لحساب المتوسط.")
-            return sum(nums) / len(nums)
+            return math.fsum(nums) / len(nums)
         if key == "COUNT":
             return len(self._expand_numeric_values(present))
+        if key == "COUNTA":
+            return sum(1 for a in present for v in self._expand_arg_values(a) if _format_result(v).strip() != "")
+        if key == "VALUE":
+            return _to_float(_req(0))
         if key == "MAX":
             nums = self._expand_numeric_values(present)
             return max(nums) if nums else 0.0
@@ -1253,8 +1260,11 @@ class FormulaEngine:
         if key == "ROUNDUP":
             v = _to_float(_req(0))
             d = max(-50, min(50, int(_to_float(_opt(1, 0)))))
-            factor = 10 ** d
-            return (math.ceil(v * factor) / factor) if v >= 0 else (math.floor(v * factor) / factor)
+            # Decimal ROUND_UP rounds away from zero, like Excel, without 1.1*100 drift.
+            with localcontext() as context:
+                context.prec = 400
+                quantum = Decimal(1).scaleb(-d)
+                return float(Decimal(str(v)).quantize(quantum, rounding=ROUND_UP))
 
         if key == "LOOKUP_WHERE":
             return self._do_lookup_where(args)
@@ -1300,7 +1310,7 @@ class FormulaEngine:
             months = _to_float(_req(2))
             if months <= 0:
                 raise _FormulaEvalError("#NUM!", "عدد الأشهر يجب أن يكون أكبر من 0.")
-            annual_rate = (annual_raw / 100.0) if annual_raw > 1.0 else annual_raw
+            annual_rate = (annual_raw / 100.0) if annual_raw >= 1.0 else annual_raw
             m_rate = annual_rate / 12.0
             if m_rate == 0:
                 return round(principal / months, 2)
@@ -1313,7 +1323,10 @@ class FormulaEngine:
             if unit in ("y", "year", "years", "سنة", "سنوات"):
                 return round((d2 - d1).days / 365.25, 2)
             if unit in ("m", "month", "months", "شهر", "أشهر", "شهور"):
-                return (d2.year - d1.year) * 12 + (d2.month - d1.month)
+                months = (d2.year - d1.year) * 12 + (d2.month - d1.month)
+                if d2.day < d1.day:
+                    months -= 1
+                return months
             return (d2 - d1).days
 
         raise _FormulaEvalError("#NAME?")
@@ -1530,9 +1543,9 @@ class FormulaEngine:
             s = str(col_spec).strip()
             if s.isdigit():
                 off = int(s) - 1
-            elif s.isalpha():
-                off = letter_to_col_index(s) - rng.c1
             else:
+                # A real header such as "name" is alphabetic too. Match headers
+                # first, then fall back to an A1 column letter (at most 3 letters).
                 off = -1
                 for c in range(rng.c1, rng.c2 + 1):
                     hdr = str(self._get_cell_value(rng.r1, c, rng.sheet_name) or "").strip()
@@ -1540,6 +1553,8 @@ class FormulaEngine:
                         off = c - rng.c1
                         by_header = True
                         break
+                if off < 0 and s.isalpha() and 1 <= len(s) <= 3:
+                    off = letter_to_col_index(s) - rng.c1
         if off < 0 or rng.c1 + off > rng.c2:
             raise _FormulaEvalError("#REF!", "رقم أو اسم العمود المطلوب خارج نطاق الجدول.")
         return off, by_header
@@ -1567,15 +1582,15 @@ class FormulaEngine:
             if not isinstance(args[i], _CellRange) or isinstance(args[i + 1], _MissingArgType):
                 raise _FormulaEvalError("#VALUE!")
             pairs.append((self._expand_arg_values(args[i]), _format_result(args[i + 1])))
-        total = 0.0
+        terms: list[float] = []
         for idx, sv in enumerate(sum_vals):
             if all(idx < len(cv) and self._match_criteria(cv[idx], crit) for cv, crit in pairs):
                 try:
                     if sv != "" and sv is not None:
-                        total += _to_float(sv)
+                        terms.append(_to_float(sv))
                 except _FormulaEvalError:
                     pass
-        return total
+        return math.fsum(terms)
 
     def _do_countifs_smart(self, args: list[Any]) -> int:
         if len(args) < 2 or len(args) % 2 != 0:
@@ -1620,11 +1635,14 @@ class FormulaEngine:
         for gk, nums in groups.items():
             if agg == "COUNT": val = len(nums)
             elif not nums: val = 0.0
-            elif agg == "SUM": val = sum(nums)
-            elif agg == "AVG": val = sum(nums) / len(nums)
+            elif agg == "SUM": val = math.fsum(nums)
+            elif agg == "AVG": val = math.fsum(nums) / len(nums)
             elif agg == "MAX": val = max(nums)
             else: val = min(nums)
-            out_rows.append([gk, round(val, 2)])
+            with localcontext() as context:
+                context.prec = 400
+                val = float(Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            out_rows.append([gk, val])
 
         if not out_rows:
             return _SpillGrid([["لا توجد بيانات"]])
@@ -1842,8 +1860,9 @@ class _ExprParser:
     def _compare(self, a: Any, b: Any, op: str) -> bool:
         try:
             fa, fb = _to_float(a), _to_float(b)
-            if op in ("=", "=="): return fa == fb
-            if op in ("<>", "!="): return fa != fb
+            close = math.isclose(fa, fb, rel_tol=1e-12, abs_tol=1e-12)
+            if op in ("=", "=="): return close
+            if op in ("<>", "!="): return not close
             if op == "<": return fa < fb
             if op == ">": return fa > fb
             if op == "<=": return fa <= fb

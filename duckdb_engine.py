@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import datetime
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 from html.parser import HTMLParser
 import io
 import json
@@ -64,8 +65,15 @@ MAX_WEB_BYTES = 5 * 1024 * 1024
 # 1. دوال استخراج وتحميل جدول الورقة إلى DuckDB
 # ==============================================================================
 
+def _round_half_up(value: float, digits: int = 2) -> float:
+    with localcontext() as context:
+        context.prec = 400
+        return float(Decimal(str(value)).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP))
+
+
 def _to_num_or_none(val: str) -> float | None:
     s = str(val or "").strip()
+    is_percent = s.endswith("%")
     for token in (",", "ر.س", "SAR", "USD", "$", "%", "€", "£"):
         s = s.replace(token, "")
     s = s.strip()
@@ -73,7 +81,9 @@ def _to_num_or_none(val: str) -> float | None:
         return None
     try:
         n = float(s)
-        return n if math.isfinite(n) else None
+        if not math.isfinite(n):
+            return None
+        return n / 100.0 if is_percent else n
     except ValueError:
         return None
 
@@ -248,13 +258,13 @@ def _compute_pivot_rows(headers: list[str], rows: list[list[str]], group_col: st
         elif not nums:
             val = None
         elif agg_up == "SUM":
-            val = round(sum(nums), 2)
+            val = _round_half_up(math.fsum(nums))
         elif agg_up == "AVG":
-            val = round(sum(nums) / len(nums), 2)
+            val = _round_half_up(math.fsum(nums) / len(nums))
         elif agg_up == "MAX":
-            val = round(max(nums), 2)
+            val = _round_half_up(max(nums))
         else:
-            val = round(min(nums), 2)
+            val = _round_half_up(min(nums))
         res_rows.append((gk, val, groups_total[gk]))
     res_rows.sort(key=lambda x: (x[1] is not None, x[1] if x[1] is not None else float("-inf")), reverse=True)
     return res_rows

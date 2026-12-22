@@ -1988,6 +1988,8 @@ def _enable_extended_sheet_state():
                             widget._scaled_cache = None
                             widget.update()
                 table.viewport().update()
+        except FileNotFoundError:
+            pass  # No sidecar metadata was saved for this workbook.
         except (OSError, ValueError, TypeError, AttributeError):
             import logging
             logging.getLogger(__name__).exception("Could not restore extended display state")

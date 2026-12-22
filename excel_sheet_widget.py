@@ -1103,12 +1103,23 @@ def _save_workbook_impl(editor, path: str) -> str:
     t = editor.current_table()
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        last_row = max((r for r in range(t.rowCount()) if any(t.get_raw_cell_text(r, c) for c in range(t.columnCount()))), default=-1)
-        for r in range(last_row + 1):
-            row_vals = [t.get_raw_cell_text(r, c) for c in range(t.columnCount())]
+        # Read each row once instead of scanning the whole sheet for the last row.
+        n_cols = t.columnCount()
+        rows_out = []
+        last_row = -1
+        for r in range(t.rowCount()):
+            row_vals = []
+            for c in range(n_cols):
+                it = t.item(r, c)
+                # CSV exports the calculated value shown on screen, not the formula.
+                raw = t.get_raw_cell_text(r, c)
+                row_vals.append(it.text() if (it is not None and raw.startswith("=")) else raw)
             while row_vals and row_vals[-1] == "":
                 row_vals.pop()
-            writer.writerow(row_vals)
+            rows_out.append(row_vals)
+            if row_vals:
+                last_row = r
+        writer.writerows(rows_out[:last_row + 1])
     return path
 
 

@@ -1,0 +1,181 @@
+name: Windows Test, Screenshot & Build EXE
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies and PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller openpyxl xlsxwriter PySide6 requests
+          if (Test-Path requirements.txt) { pip install -r requirements.txt }
+
+      - name: Detect entry point
+        shell: pwsh
+        run: |
+          $candidates = @('run.py', 'main.py', 'app.py', 'gui.py', 'excel_pro.py')
+          $entry = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $entry) {
+            $hit = Get-ChildItem -Filter *.py | Select-String -Pattern '__main__' -List | Select-Object -First 1
+            if ($hit) { $entry = $hit.Path }
+          }
+          if (-not $entry) { throw 'No application entry point found.' }
+          "ENTRY_FILE=$entry" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Entry point: $entry"
+
+      - name: Run GUI and capture window screenshot
+        shell: pwsh
+        run: |
+          $entry = $env:ENTRY_FILE
+          $outLog = Join-Path $PWD 'gui_stdout.log'
+          $errLog = Join-Path $PWD 'gui_stderr.log'
+          $proc = Start-Process python -ArgumentList "`"$entry`"" -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          try {
+            Add-Type -AssemblyName System.Drawing
+            Add-Type -AssemblyName System.Windows.Forms
+            $cs = @(
+              'using System;',
+              'using System.Runtime.InteropServices;',
+              'public class NativeCapture {',
+              '  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }',
+              '  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);',
+              '  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);',
+              '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+              '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+              '}'
+            ) -join "`n"
+            Add-Type -TypeDefinition $cs
+            $handle = [IntPtr]::Zero
+            for ($i = 0; $i -lt 60; $i++) {
+              Start-Sleep -Milliseconds 500
+              $proc.Refresh()
+              if ($proc.HasExited) { break }
+              if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { $handle = $proc.MainWindowHandle; break }
+            }
+            if ($handle -ne [IntPtr]::Zero) {
+              [NativeCapture]::ShowWindow($handle, 9) | Out-Null
+              [NativeCapture]::SetForegroundWindow($handle) | Out-Null
+              Start-Sleep -Seconds 3
+              $rect = [NativeCapture+RECT]::new()
+              [NativeCapture]::GetWindowRect($handle, [ref]$rect) | Out-Null
+              $w = [Math]::Max(1, $rect.Right - $rect.Left)
+              $h = [Math]::Max(1, $rect.Bottom - $rect.Top)
+              $bmp = New-Object System.Drawing.Bitmap $w, $h
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $hdc = $g.GetHdc()
+              $ok = [NativeCapture]::PrintWindow($handle, $hdc, 2)
+              $g.ReleaseHdc($hdc)
+              if (-not $ok) {
+                $g.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bmp.Size)
+              }
+              $g.Dispose()
+              $bmp.Save((Join-Path $PWD 'screenshot.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+              $bmp.Dispose()
+              Write-Host "Captured GUI window ($w x $h)."
+            } else {
+              Write-Warning 'GUI window was not found; saving a full-screen screenshot.'
+              $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+              $g.Dispose()
+              $bmp.Save((Join-Path $PWD 'screenshot.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+              $bmp.Dispose()
+            }
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+          if (-not (Test-Path 'screenshot.png')) { throw 'Screenshot was not created.' }
+          if (Test-Path 'gui_stderr.log') { Get-Content 'gui_stderr.log' }
+
+      - name: Upload GUI screenshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-gui-screenshot
+          path: |
+            screenshot.png
+            gui_stdout.log
+            gui_stderr.log
+            startup_error.txt
+          if-no-files-found: warn
+
+      - name: Build lightweight standalone Windows EXE
+        shell: pwsh
+        run: |
+          # Keep PyInstaller's .spec and build output out of the source tree.
+          pyinstaller --noconfirm --clean --onefile --windowed --name "SmartExcelPro" `
+            --distpath dist --workpath build --specpath build `
+            --add-data "*.json;." --add-data "echarts.min.js;." `
+            --exclude-module PySide6.QtWebEngineCore `
+            --exclude-module PySide6.QtWebEngineWidgets `
+            --exclude-module PySide6.QtWebEngineQuick `
+            --exclude-module PySide6.QtWebEngine `
+            --exclude-module PySide6.QtQml `
+            --exclude-module PySide6.QtQuick `
+            --exclude-module PySide6.QtQuickWidgets `
+            --exclude-module PySide6.QtQuick3D `
+            --exclude-module PySide6.QtQuickControls2 `
+            --exclude-module PySide6.QtWebChannel `
+            --exclude-module PySide6.QtWebSockets `
+            --exclude-module PySide6.QtPdf `
+            --exclude-module PySide6.QtPdfWidgets `
+            --exclude-module PySide6.Qt3DCore `
+            --exclude-module PySide6.Qt3DRender `
+            --exclude-module PySide6.Qt3DInput `
+            --exclude-module PySide6.Qt3DLogic `
+            --exclude-module PySide6.Qt3DAnimation `
+            --exclude-module PySide6.Qt3DExtras `
+            --exclude-module PySide6.QtCharts `
+            --exclude-module PySide6.QtDataVisualization `
+            --exclude-module PySide6.QtSql `
+            --exclude-module PySide6.QtTest `
+            --exclude-module PySide6.QtDesigner `
+            --exclude-module PySide6.QtHelp `
+            --exclude-module PySide6.QtPositioning `
+            --exclude-module PySide6.QtSensors `
+            --exclude-module PySide6.QtSerialPort `
+            --exclude-module PySide6.QtBluetooth `
+            --exclude-module PySide6.QtNfc `
+            --exclude-module PySide6.QtRemoteObjects `
+            --exclude-module PySide6.QtScxml `
+            --exclude-module PySide6.QtStateMachine `
+            --exclude-module PySide6.QtTextToSpeech `
+            --exclude-module PySide6.QtUiTools `
+            --exclude-module PySide6.QtXml `
+            --exclude-module PySide6.QtMultimediaWidgets `
+            --exclude-module PyQt6 `
+            --exclude-module PyQt5 `
+            --exclude-module tkinter `
+            --exclude-module customtkinter `
+            --exclude-module matplotlib `
+            --exclude-module IPython `
+            --exclude-module scipy `
+            --exclude-module sympy `
+            --exclude-module pytest `
+            $env:ENTRY_FILE
+          $exe = Get-Item 'dist\SmartExcelPro.exe'
+          Write-Host ("Built {0} ({1:N1} MB)" -f $exe.Name, ($exe.Length / 1MB))
+          if ($exe.Length -gt 120MB) { throw "SmartExcelPro.exe is unexpectedly large: $($exe.Length) bytes" }
+
+      - name: Upload SmartExcelPro EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartExcelPro-EXE
+          path: dist/SmartExcelPro.exe
+          if-no-files-found: error

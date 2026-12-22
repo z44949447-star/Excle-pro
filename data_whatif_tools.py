@@ -12,6 +12,7 @@ data_whatif_tools.py
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 import math
 import re
 
@@ -42,6 +43,25 @@ from excel_features import ROLE_BORDER, ROLE_DROPDOWN, ROLE_FORMULA
 from formulas_engine import col_index_to_letter, letter_to_col_index
 from i18n import is_rtl
 from theme_icons import get_dialog_stylesheet
+
+
+def _parse_number(text) -> float:
+    """Parse numbers typed by the user: commas, currency and % are supported."""
+    raw = str(text or "").strip()
+    is_percent = raw.endswith("%")
+    s = raw.replace(",", "").replace("ر.س", "").replace("SAR", "").replace("$", "").replace("%", "").strip()
+    if not s:
+        raise ValueError("empty number")
+    value = float(s)
+    if not math.isfinite(value):
+        raise ValueError("not finite")
+    return value / 100.0 if is_percent else value
+
+
+def _round_half_up(value: float, digits: int = 2) -> float:
+    with localcontext() as context:
+        context.prec = 400
+        return float(Decimal(str(value)).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP))
 
 
 # ==============================================================================
@@ -512,9 +532,7 @@ class GoalSeekDialog(QDialog):
             QMessageBox.warning(self, "تنبيه" if ar else "Notice", "تحقق من مراجع الخلايا." if ar else "Invalid cell references.")
             return
         try:
-            target_val = float(self.txt_val.text().strip())
-            if not math.isfinite(target_val):
-                raise ValueError()
+            target_val = _parse_number(self.txt_val.text())
         except ValueError:
             QMessageBox.warning(self, "تنبيه" if ar else "Notice", "أدخل رقماً صحيحاً للهدف." if ar else "Invalid target number.")
             return
@@ -534,7 +552,7 @@ class GoalSeekDialog(QDialog):
         had_orig_item = (t.item(cr, cc) is not None)
         orig_raw = t.get_raw_cell_text(cr, cc)
         try:
-            x0 = float(orig_raw.replace(",", "") or "1")
+            x0 = _parse_number(orig_raw) if orig_raw.strip() else 1.0
         except ValueError:
             x0 = 1.0
 
@@ -1120,7 +1138,7 @@ class AdvancedFilterDialog(QDialog):
         rv = None
         if op in (">", "<", ">=", "<="):
             try:
-                rv = float(q.replace(",", ""))
+                rv = _parse_number(q)
             except ValueError:
                 QMessageBox.warning(self, "تنبيه" if ar else "Notice", "أدخل رقماً صحيحاً للمقارنة." if ar else "Enter a valid number for comparison.")
                 return
@@ -1137,7 +1155,7 @@ class AdvancedFilterDialog(QDialog):
                 show = q.lower() == txt.lower()
             else:
                 try:
-                    lv = float(txt.replace(",", "").replace("ر.س", "").replace("$", "").strip())
+                    lv = _parse_number(txt)
                     if op == ">": show = lv > rv
                     elif op == "<": show = lv < rv
                     elif op == ">=": show = lv >= rv
@@ -1217,11 +1235,8 @@ class ConsolidateDialog(QDialog):
                     max_cols_needed = max(max_cols_needed, c + 1)
                     txt = it.text().strip()
                     try:
-                        v_num = float(txt.replace(",", "").replace("ر.س", "").replace("$", "").strip())
-                        if math.isfinite(v_num):
-                            cells_nums.setdefault((r, c), []).append(v_num)
-                        else:
-                            cells_txt.setdefault((r, c), txt)
+                        v_num = _parse_number(txt)
+                        cells_nums.setdefault((r, c), []).append(v_num)
                     except ValueError:
                         cells_txt.setdefault((r, c), txt)
 
@@ -1238,12 +1253,14 @@ class ConsolidateDialog(QDialog):
             for (r, c), txt in cells_txt.items():
                 dst.setItem(r, c, QTableWidgetItem(txt))
             for (r, c), nums in cells_nums.items():
-                if fn == "AVERAGE": res = sum(nums) / len(nums)
+                if fn == "AVERAGE": res = math.fsum(nums) / len(nums)
                 elif fn == "COUNT": res = float(len(nums))
                 elif fn == "MAX": res = max(nums)
                 elif fn == "MIN": res = min(nums)
-                else: res = sum(nums)
-                dst.setItem(r, c, QTableWidgetItem(str(int(res) if res.is_integer() else round(res, 2))))
+                else: res = math.fsum(nums)
+                if not res.is_integer():
+                    res = _round_half_up(res)
+                dst.setItem(r, c, QTableWidgetItem(str(int(res) if res.is_integer() else res)))
             dst.resizeColumnsToContents()
         finally:
             self.editor._updating = False

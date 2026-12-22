@@ -491,7 +491,10 @@ def _execute_duckdb_sql_tool(editor, act: dict) -> None:
 
 
 def _finite_number(value, default, minimum=-100000, maximum=100000):
-    value = float(default if value is None else value)
+    try:
+        value = float(default if value is None else value)
+    except (TypeError, ValueError):
+        raise ValueError("القيمة الرقمية غير صالحة")
     if not math.isfinite(value):
         raise ValueError("القيمة الرقمية غير صالحة")
     return max(minimum, min(maximum, value))

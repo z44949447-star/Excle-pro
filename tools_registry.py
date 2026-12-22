@@ -446,11 +446,10 @@ _KNOWN_ACTIONS = set({
     "duckdb_query", "sql_query",
 })
 
+# Only actions that address a specific cell need a cell reference. Formatting
+# and clearing actions that omit a cell apply to the current selection.
 _ACTIONS_REQUIRING_CELL = frozenset({
-    "select", "write", "bold", "italic", "underline", "strike", "font",
-    "fill", "gradient", "text_color", "align", "borders", "merge",
-    "table_style", "autofill", "comment", "dropdown", "cond_format",
-    "clear", "clear_content", "clear_formatting", "clear_all",
+    "select", "write", "comment", "dropdown", "cond_format",
     "split_col", "hyperlink", "number_format",
 })
 

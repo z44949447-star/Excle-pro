@@ -46,7 +46,9 @@ from theme_icons import get_base_dir, get_dialog_stylesheet
 try:
     from PySide6.QtWebEngineWidgets import QWebEngineView
     HAS_WEBENGINE = True
-except ImportError:
+except Exception:
+    # The standalone EXE excludes QtWebEngine on purpose; use the native Qt canvas.
+    QWebEngineView = None
     HAS_WEBENGINE = False
 
 
@@ -55,12 +57,16 @@ except ImportError:
 # ==============================================================================
 
 def _parse_float_safe(text: str) -> float | None:
-    s = str(text or "").strip().replace(",", "").replace("ر.س", "").replace("$", "").replace("%", "").strip()
+    raw = str(text or "").strip()
+    is_percent = raw.endswith("%")
+    s = raw.replace(",", "").replace("ر.س", "").replace("$", "").replace("%", "").strip()
     if not s:
         return None
     try:
         v = float(s)
-        return v if math.isfinite(v) else None
+        if not math.isfinite(v):
+            return None
+        return v / 100.0 if is_percent else v
     except ValueError:
         return None
 
@@ -130,7 +136,7 @@ def extract_chart_payload(table, range_str: str = "", lang: str = "ar", aggregat
     if r2 < r1 or c2 < c1:
         return None
 
-    if r2 - r1 >= 2 and table.columnSpan(r1, c1) >= (c2 - c1 + 1):
+    if r2 - r1 >= 2 and table.columnSpan(r1, c1) > 1 and table.columnSpan(r1, c1) >= (c2 - c1 + 1):
         r1 += 1
 
     row0_nums = sum(
@@ -202,7 +208,7 @@ def extract_chart_payload(table, range_str: str = "", lang: str = "ar", aggregat
             if cat not in grouped:
                 grouped[cat] = [0.0] * len(numeric_cols)
             for s_i, col_i in enumerate(numeric_cols):
-                grouped[cat][s_i] += series_data[col_i][idx]
+                grouped[cat][s_i] = math.fsum((grouped[cat][s_i], series_data[col_i][idx]))
         categories = list(grouped.keys())
         series = [
             {"name": col_headers[col_i - c1], "data": [round(grouped[cat][s_i], 4) for cat in categories]}
@@ -892,8 +898,14 @@ class ChartDockPanel(QFrame):
 
         def _save_pix(pix) -> None:
             if not pix or pix.isNull():
+                QMessageBox.warning(self, "تنبيه" if ar else "Warning", "تعذر إنشاء صورة الرسم البياني." if ar else "Could not render the chart image.")
                 return
-            pix.save(path, "PNG")
+            try:
+                if not pix.save(path, "PNG"):
+                    raise OSError("PNG save failed")
+            except (OSError, PermissionError):
+                QMessageBox.warning(self, "تنبيه" if ar else "Warning", "تعذر حفظ الصورة؛ تأكد من أن الملف غير مفتوح وأن المجلد قابل للكتابة." if ar else "Could not save the image. Close the file if it is open and check folder permissions.")
+                return
             self.insert_image_requested.emit(path)
             QMessageBox.information(self, "تم" if ar else "Done", "تم تصدير الرسم البياني بنجاح." if ar else "Chart exported.")
 

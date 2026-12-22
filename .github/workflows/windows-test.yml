@@ -2,6 +2,8 @@ name: Windows Test, Screenshot & Build EXE
 
 on:
   push:
+    branches-ignore:
+      - ci-status
   pull_request:
   workflow_dispatch:
 
@@ -195,3 +197,71 @@ jobs:
           name: SmartExcelPro-EXE
           path: dist/SmartExcelPro.exe
           if-no-files-found: error
+
+  publish-ci-status:
+    needs: build-and-test-windows
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download GUI screenshot artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: windows-gui-screenshot
+          path: collected/screenshot-files
+
+      - name: Collect run status and logs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          NEEDS_JSON: ${{ toJson(needs) }}
+        run: |
+          set -u
+          mkdir -p collected
+          printf '%s\n' "$NEEDS_JSON" > collected/needs.json
+          gh run view "$RUN_ID" --repo "$REPO" \
+            --json status,conclusion,headSha,headBranch,event,url,jobs,workflowName,createdAt,updatedAt \
+            > collected/run.json || true
+          gh run view "$RUN_ID" --repo "$REPO" --log-failed > collected/failed-steps.log || true
+          if [ -s collected/failed-steps.log ]; then
+            tail -c 400000 collected/failed-steps.log > collected/failed-steps.tail.log
+            mv collected/failed-steps.tail.log collected/failed-steps.log
+          else
+            rm -f collected/failed-steps.log
+          fi
+          ls -la collected
+
+      - name: Checkout repository for publishing
+        uses: actions/checkout@v4
+        with:
+          path: publish-repo
+          fetch-depth: 1
+
+      - name: Publish results to ci-status branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd publish-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan ci-status
+          git rm -rf --quiet . || true
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -r ../collected/. .
+          git add -A
+          git commit -m "CI status for run ${GITHUB_RUN_ID} (${GITHUB_SHA:0:7})" || true
+          git push --force origin HEAD:ci-status
+
+      - name: Upload CI status report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-status-report
+          path: collected
+          if-no-files-found: warn

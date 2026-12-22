@@ -1,0 +1,17 @@
+{
+  "provider": "gemini",
+  "models": {
+    "gemini": "gemini-2.5-flash",
+    "openai": "gpt-6.2-sol",
+    "anthropic": "claude-sonnet-5-5",
+    "mistral": "mistral-small-latest",
+    "groq": "llama-3.3-70b-versatile",
+    "deepseek": "deepseek-chat",
+    "openrouter": "google/gemini-2.5-flash",
+    "custom": "local-model"
+  },
+  "custom_base_url": "http://localhost:1234/v1",
+  "custom_vision_enabled": false,
+  "thinking_mode": "normal",
+  "execution_mode": "ai_and_tools"
+}

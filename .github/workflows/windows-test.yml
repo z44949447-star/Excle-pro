@@ -4,7 +4,11 @@ on:
   push:
     branches-ignore:
       - ci-status
+    paths-ignore:
+      - '.ci-status/**'
   pull_request:
+    paths-ignore:
+      - '.ci-status/**'
   workflow_dispatch:
 
 jobs:
@@ -265,3 +269,33 @@ jobs:
           name: ci-status-report
           path: collected
           if-no-files-found: warn
+
+      - name: Publish report onto the source branch
+        if: github.event_name == 'push' && github.ref_name != 'main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TARGET: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+          RESULT: ${{ needs.build-and-test-windows.result }}
+        run: |
+          set -u
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3; do
+            rm -rf report-repo
+            git clone --quiet --depth 10 --branch "$TARGET" \
+              "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" report-repo || { sleep 10; continue; }
+            cd report-repo
+            rm -rf .ci-status
+            mkdir -p .ci-status
+            cp -r ../collected/. .ci-status/
+            git add -A .ci-status
+            git commit -q -m "[ci-status] run ${RUN_ID}: ${RESULT}" || { echo 'No report changes.'; break; }
+            if git push --quiet origin "HEAD:${TARGET}"; then
+              echo 'CI status report pushed.'
+              break
+            fi
+            sleep 15
+          done

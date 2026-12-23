@@ -1096,6 +1096,12 @@ def _save_workbook_impl(editor, path: str) -> str:
             wb.defined_names.add(DefinedName(name,attr_text=attr_text))
         wb.save(path)
         wb.close()
+        # حساب القيم المخزنة (cached values) عبر Formualizer إن توفرت؛ الفشل لا يمنع الحفظ.
+        try:
+            from formualizer_bridge import apply_cached_values_to_xlsx
+            apply_cached_values_to_xlsx(path)
+        except Exception:
+            pass
         return path
 
     if not path.lower().endswith(".csv"):

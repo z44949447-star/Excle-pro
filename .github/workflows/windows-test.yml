@@ -10,6 +10,11 @@ on:
     paths-ignore:
       - '.ci-status/**'
   workflow_dispatch:
+    inputs:
+      publish_source_release:
+        description: 'Publish the source ZIP to the GitHub Release smartexcelpro-source'
+        type: boolean
+        default: false
 
 jobs:
   build-and-test-windows:
@@ -224,8 +229,8 @@ jobs:
           path: SmartExcelPro-Source.zip
           if-no-files-found: error
 
-      - name: Publish source ZIP to a separate GitHub Release
-        if: github.event_name == 'push'
+      - name: Publish source ZIP to a separate GitHub Release (manual only)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.publish_source_release == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

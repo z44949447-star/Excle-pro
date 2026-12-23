@@ -9,6 +9,7 @@ ai_tool_registry.py
    - read_range: قراءة قيم ومعادلات نطاق محدد.
    - list_ai_tools: قائمة الأدوات المتاحة في السجل الموحد.
    - evaluate_formula_advanced: حساب صيغة بالمحرك المساعد Formualizer مع رجوع تلقائي لمحرك التطبيق.
+   - verify_formulas: تدقيق معادلات الورقة ومقارنة القيم المعروضة بنتائج المحرك المتقدم.
 4) توليد قسم مختصر للسجل يوضع في تعليمات النظام.
 
 هذا الملف لا يعتمد على Qt عند الاستيراد، ويمكن اختباره بدون واجهة.
@@ -24,7 +25,7 @@ from typing import Callable
 
 
 PERMISSIONS = ("read", "write", "confirm")
-READ_ACTIONS = ("app_state", "read_range", "list_ai_tools", "evaluate_formula_advanced")
+READ_ACTIONS = ("app_state", "read_range", "list_ai_tools", "evaluate_formula_advanced", "verify_formulas")
 MAX_READ_CELLS = 600
 MAX_CELL_CHARS = 300
 
@@ -138,6 +139,7 @@ _BUILTIN_ACTIONS: dict[str, tuple[str, str, str]] = {
     "read_range": ("read", "read", "قراءة قيم ومعادلات نطاق محدد"),
     "list_ai_tools": ("read", "read", "قائمة الأدوات المتاحة في السجل"),
     "evaluate_formula_advanced": ("calc", "read", "حساب صيغة بالمحرك المتقدم مع رجوع تلقائي لمحرك التطبيق"),
+    "verify_formulas": ("calc", "read", "تدقيق معادلات الورقة ومقارنة القيم المعروضة"),
 }
 
 # توضيح وسائط أدوات القراءة (تُعرض للذكاء الاصطناعي في التعليمات)
@@ -152,6 +154,9 @@ _READ_TOOL_PARAMS = {
         "formula": "صيغة مثل =SUM(A1:A10) أو =PMT(0.05/12,12,10000) (إلزامي)",
         "cell": "خلية اختيارية لتحديد موضع الحساب مثل D5",
         "engine": "auto | formualizer | app (الافتراضي auto)",
+    },
+    "verify_formulas": {
+        "cell": "نطاق اختياري مثل A1:D20 (افتراضياً كل الورقة النشطة)",
     },
 }
 
@@ -450,11 +455,23 @@ def _tool_evaluate_formula_advanced(editor, action: dict) -> str:
         )
 
 
+def _tool_verify_formulas(editor, action: dict) -> str:
+    try:
+        from formualizer_bridge import verify_formulas_payload
+        return verify_formulas_payload(editor, action)
+    except Exception as exc:
+        return json.dumps(
+            {"ok": False, "error": f"تعذر تدقيق المعادلات: {exc}"},
+            ensure_ascii=False, separators=(",", ":"),
+        )
+
+
 _READ_HANDLERS = {
     "app_state": _tool_app_state,
     "read_range": _tool_read_range,
     "list_ai_tools": _tool_list_ai_tools,
     "evaluate_formula_advanced": _tool_evaluate_formula_advanced,
+    "verify_formulas": _tool_verify_formulas,
 }
 
 
@@ -550,6 +567,7 @@ def build_registry_prompt_section(lang: str = "ar") -> str:
             '- {"action": "read_range", "cell": "A1:D20", "mode": "both"}  values/formulas of a range (mode: values|formulas|both)',
             '- {"action": "list_ai_tools"}  list every registered tool with its permission',
             '- {"action": "evaluate_formula_advanced", "formula": "=SUM(A1:A10)", "cell": "D1", "engine": "auto"}  evaluate a formula on live sheet data; engine: auto|formualizer|app',
+            '- {"action": "verify_formulas", "cell": "A1:D20"}  audit sheet formulas against the advanced engine (cell is optional; default whole active sheet)',
         ]
         return "\n".join(lines) + "\n"
     lines = [
@@ -561,6 +579,7 @@ def build_registry_prompt_section(lang: str = "ar") -> str:
         '- {"action": "read_range", "cell": "A1:D20", "mode": "both"}  قيم ومعادلات نطاق (mode: values لفيم فقط | formulas للمعادلات | both للاثنين).',
         '- {"action": "list_ai_tools"}  قائمة كل الأدوات المسجلة مع مستوى أمانها وتصنيفها.',
         '- {"action": "evaluate_formula_advanced", "formula": "=SUM(A1:A10)", "cell": "D1", "engine": "auto"}  حساب صيغة على بيانات الورقة الحقيقية (engine: auto | formualizer | app).',
+        '- {"action": "verify_formulas", "cell": "A1:D20"}  تدقيق معادلات الورقة عبر المحرك المتقدم ومقارنة القيم المعروضة (cell اختيارية؛ الافتراضي كل الورقة).',
         "استخدم أدوات القراءة هذه عند الحاجة إلى بيانات دقيقة من الورقة بدل التخمين، ولا تخترع قيماً.",
     ]
     return "\n".join(lines) + "\n"

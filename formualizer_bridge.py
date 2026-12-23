@@ -30,6 +30,7 @@ MAX_SCAN_ROWS = 3000
 MAX_SCAN_COLS = 120
 MAX_CELLS = 60000
 MAX_NAMED_RANGE_EXPANSIONS = 200
+MAX_CELL_CHARS = 300
 
 # دوال خاصة بالتطبيق لا يعرفها Formualizer؛ نستخدم لها محرك التطبيق مباشرة.
 APP_ONLY_FUNCTIONS = frozenset({
@@ -532,3 +533,187 @@ def evaluate_formula_payload(editor, action: dict) -> str:
     engine = str(action.get("engine") or "auto")
     result = evaluate_formula_on_editor(editor, formula, cell if isinstance(cell, str) else None, engine)
     return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+
+# ==============================================================================
+# تدقيق معادلات الورقة (مقارنة المعروض بنتيجة المحرك المتقدم)
+# ==============================================================================
+
+MAX_VERIFY_CELLS = 500
+MAX_VERIFY_LIST = 50
+
+
+def _parse_range(cell: Any) -> tuple[int, int, int, int] | None:
+    if not isinstance(cell, str) or not cell.strip():
+        return None
+    parts = cell.strip().replace("$", "").upper().split(":")
+    if len(parts) > 2:
+        return None
+    p1 = _parse_single_cell(parts[0])
+    p2 = _parse_single_cell(parts[1]) if len(parts) == 2 else p1
+    if p1 is None or p2 is None:
+        return None
+    return min(p1[0], p2[0]), min(p1[1], p2[1]), max(p1[0], p2[0]), max(p1[1], p2[1])
+
+
+def _values_match(a: str, b: str) -> bool:
+    sa, sb = str(a or "").strip(), str(b or "").strip()
+    if sa == sb:
+        return True
+    try:
+        fa, fb = float(sa), float(sb)
+        return abs(fa - fb) <= 1e-9 * max(1.0, abs(fa), abs(fb))
+    except (ValueError, OverflowError):
+        return sa.casefold() == sb.casefold()
+
+
+def verify_formulas(editor, cell_range: str | None = None) -> dict:
+    """
+    تدقيق معادلات الورقة النشطة: نحسب كل معادلة بالمحرك المتقدم ونقارنها بالقيمة المعروضة.
+    لا يعدّل أي شيء. يرجع تقريراً مختصراً بالأخطاء والاختلافات والدوال غير المدعومة.
+    """
+    if not is_available():
+        return {"ok": False, "error": "محرك Formualizer غير مثبت."}
+    sheets = _table_sheets(editor)
+    table = editor.current_table() if hasattr(editor, "current_table") else None
+    if not sheets or table is None:
+        return {"ok": False, "error": "لا توجد ورقة نشطة."}
+    notes: list[str] = []
+    wb, _bounds = _build_workbook(sheets, getattr(editor, "_named_ranges", None)
+                                  if isinstance(getattr(editor, "_named_ranges", None), dict) else None, notes)
+    wb_names = list(wb.sheet_names) if not callable(wb.sheet_names) else list(wb.sheet_names())
+    sheet_name = None
+    for idx, (_n, tbl) in enumerate(sheets):
+        if tbl is table and idx < len(wb_names):
+            sheet_name = wb_names[idx]
+            break
+    if sheet_name is None:
+        return {"ok": False, "error": "تعذر تحديد الورقة النشطة."}
+    rng = _parse_range(cell_range) if cell_range else None
+    if rng is None:
+        n_rows = min(int(table.rowCount()), MAX_SCAN_ROWS)
+        n_cols = min(int(table.columnCount()), MAX_SCAN_COLS)
+        r1, c1, r2, c2 = 0, 0, max(0, n_rows - 1), max(0, n_cols - 1)
+    else:
+        r1, c1, r2, c2 = rng
+        r2 = min(r2, max(0, int(table.rowCount()) - 1))
+        c2 = min(c2, max(0, int(table.columnCount()) - 1))
+    checked = matched = mismatched = engine_errors = unsupported = 0
+    truncated = False
+    mismatch_list: list[dict] = []
+    error_list: list[dict] = []
+    unsupported_list: list[dict] = []
+    named = getattr(editor, "_named_ranges", None)
+    named = named if isinstance(named, dict) else None
+    for r in range(r1, r2 + 1):
+        for c in range(c1, c2 + 1):
+            it = table.item(r, c)
+            if it is None:
+                continue
+            raw = _cell_raw(table, r, c)
+            if not raw.lstrip().startswith("="):
+                continue
+            if checked >= MAX_VERIFY_CELLS:
+                truncated = True
+                break
+            displayed = ""
+            try:
+                displayed = str(it.text())
+            except Exception:
+                pass
+            translated = translate_formula(_expand_named(raw, named))
+            app_only = app_only_functions(translated)
+            if app_only:
+                unsupported += 1
+                if len(unsupported_list) < MAX_VERIFY_LIST:
+                    unsupported_list.append({"cell": f"{_col_letters(c)}{r + 1}", "formula": raw[:MAX_FORMULA_LEN],
+                                             "functions": app_only})
+                continue
+            checked += 1
+            try:
+                raw_val = wb.evaluate_cell(sheet_name, r + 1, c + 1)
+                ok_v, text, err = _format_value(raw_val)
+            except Exception as exc:
+                ok_v, text, err = False, "", f"#ERROR! ({exc})"
+            coord = f"{_col_letters(c)}{r + 1}"
+            if not ok_v:
+                engine_errors += 1
+                if len(error_list) < MAX_VERIFY_LIST:
+                    error_list.append({"cell": coord, "formula": raw[:MAX_FORMULA_LEN], "advanced": err, "displayed": displayed[:MAX_CELL_CHARS]})
+                continue
+            if _values_match(displayed, text):
+                matched += 1
+            else:
+                mismatched += 1
+                if len(mismatch_list) < MAX_VERIFY_LIST:
+                    mismatch_list.append({"cell": coord, "formula": raw[:MAX_FORMULA_LEN],
+                                          "displayed": displayed[:MAX_CELL_CHARS], "advanced": text[:MAX_CELL_CHARS]})
+        if truncated:
+            break
+    payload = {
+        "ok": True,
+        "sheet": sheet_name,
+        "range": cell_range or "whole_sheet",
+        "checked": checked,
+        "matched": matched,
+        "mismatched": mismatched,
+        "engine_errors": engine_errors,
+        "unsupported": unsupported,
+        "truncated": truncated,
+        "mismatches": mismatch_list,
+        "errors": error_list,
+        "unsupported_formulas": unsupported_list,
+    }
+    if notes:
+        payload["notes"] = notes
+    return payload
+
+
+def verify_formulas_payload(editor, action: dict) -> str:
+    """تنفيذ أداة الذكاء الاصطناعي verify_formulas وإرجاع JSON."""
+    cell = action.get("cell")
+    result = verify_formulas(editor, cell if isinstance(cell, str) else None)
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+
+# ==============================================================================
+# القيم المخزنة عند الحفظ (cached values)
+# ==============================================================================
+
+def apply_cached_values_to_xlsx(path: str, *, max_formulas: int = 20000) -> dict:
+    """
+    حساب القيم المخزنة لملف xlsx بعد حفظه عبر openpyxl.
+    يحافظ على الصيغ كما هي ويضيـف القيم المحسوبة للدوال القياسية فقط.
+    لا يرفع استثناء: عند أي فشل يبقى الملف المحفوظ كما هو.
+    """
+    if not is_available():
+        return {"applied": False, "reason": "unavailable"}
+    tmp = ""
+    try:
+        import os
+        target = os.fspath(path)
+        if not str(target).lower().endswith(".xlsx") or not os.path.exists(target):
+            return {"applied": False, "reason": "not_xlsx"}
+        tmp = f"{target}.cached.xlsx"
+        res = _fz.recalculate_file(target, output=tmp, limits={"maxFormulaCells": int(max_formulas)})
+        if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+            os.replace(tmp, target)
+            info = res if isinstance(res, dict) else {}
+            return {
+                "applied": True,
+                "status": str(info.get("status", "")),
+                "evaluated": int(info.get("evaluated", 0) or 0),
+                "errors": int(info.get("errors", 0) or 0),
+                "unknown_functions": info.get("unknown_functions", []) or [],
+            }
+        return {"applied": False, "reason": "no_output"}
+    except Exception as exc:
+        return {"applied": False, "reason": str(exc)}
+    finally:
+        if tmp:
+            try:
+                import os
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass

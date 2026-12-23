@@ -615,6 +615,16 @@ def validate_and_fix_actions(
                 else:
                     warnings.append(f"تم تجاهل الخلية غير الصالحة في evaluate_formula_advanced: {raw_cell}")
             fixed = cleaned
+        elif kind == "verify_formulas":
+            cleaned = {"action": kind}
+            raw_cell = fixed.get("cell") or fixed.get("range")
+            if raw_cell:
+                norm_cell = _normalize_cell_ref(raw_cell, allow_range=True)
+                if norm_cell:
+                    cleaned["cell"] = norm_cell
+                else:
+                    warnings.append(f"تم تجاهل النطاق غير الصالح في verify_formulas: {raw_cell}")
+            fixed = cleaned
         elif kind in ("app_state", "list_ai_tools"):
             for extra_key in [k for k in fixed if k != "action"]:
                 fixed.pop(extra_key, None)

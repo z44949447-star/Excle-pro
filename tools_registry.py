@@ -549,7 +549,7 @@ def validate_and_fix_actions(
             continue
         fixed["action"] = kind
         if kind == "call_editor_tool" and str(fixed.get("method", "")) in (
-                "export_pdf", "export_word", "export_html_report"):
+                "export_pdf", "export_word", "export_html_report", "export_pptx", "export_xlsx_fast"):
             export_name = str(fixed.pop("method"))
             args = fixed.pop("args", {})
             if isinstance(args, dict):

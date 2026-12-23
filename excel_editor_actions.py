@@ -2411,6 +2411,41 @@ class ExcelActionsMixin:
             self._updating = False
             self._notify_state_changed()
 
+    def open_file_fast(self) -> None:
+        """فتح سريع لملف xlsx بالقيم المخزنة فقط عبر python-calamine (بدون تنسيقات)."""
+        ar = (self.lang == "ar")
+        if self.is_modified:
+            answer = QMessageBox.question(
+                self, "فتح سريع" if ar else "Fast Open",
+                "هل تريد حفظ التعديلات الحالية قبل فتح ملف آخر؟" if ar else "Save current changes before opening another workbook?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+            )
+            if answer == QMessageBox.StandardButton.Cancel:
+                return
+            if answer == QMessageBox.StandardButton.Yes and not self.save_file():
+                return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "فتح سريع (قيم فقط)" if ar else "Fast Open (values only)", "", "Excel (*.xlsx)")
+        if not path:
+            return
+        try:
+            self._updating = True
+            from fast_xlsx import open_xlsx_fast_values
+            open_xlsx_fast_values(self, path)
+            # الفتح السريع لا يحفظ التنسيقات؛ لا نربطه بالملف الأصلي حتى لا نستبدله بقيم فقط.
+            self.current_file_path = None
+            self.is_modified = False
+            if hasattr(self, "file_name_badge"):
+                self.file_name_badge.setText((os.path.basename(path) + (" (قيم فقط)" if ar else " (values only)")))
+            self._on_sheet_changed()
+        except Exception as e:
+            QMessageBox.critical(self, "Fast Open", str(e))
+            if self.sheets_tabs.count() == 0:
+                self.add_new_sheet(f"{tr('sheet_prefix', self.lang)} 1")
+        finally:
+            self._updating = False
+            self._notify_state_changed()
+
     def _make_configured_printer(self):
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         printer.setPageOrientation(QPageLayout.Orientation.Landscape if self.print_landscape else QPageLayout.Orientation.Portrait)

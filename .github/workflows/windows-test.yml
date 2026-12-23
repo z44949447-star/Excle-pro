@@ -42,7 +42,8 @@ jobs:
         shell: pwsh
         run: |
           python -c "import formualizer_bridge as fb; assert fb.is_available(), 'formualizer is not installed'; print('Formualizer bridge ready')"
-          python -m py_compile formualizer_bridge.py ai_tool_registry.py tools_registry.py ai_bridge.py
+          python -c "import fast_xlsx, export_reports, python_calamine, xlsxwriter, pptx; assert fast_xlsx.HAS_CALAMINE and fast_xlsx.HAS_XLSXWRITER and export_reports.HAS_PPTX; print('Fast IO and PowerPoint export ready')"
+          python -m py_compile formualizer_bridge.py fast_xlsx.py ai_tool_registry.py tools_registry.py ai_bridge.py export_reports.py
 
       - name: Detect entry point
         shell: pwsh

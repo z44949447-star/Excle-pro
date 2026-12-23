@@ -1387,7 +1387,7 @@ class SheetAutomationRunner:
 
         if kind == "call_editor_tool":
             m_name = str(act.get("method", "")).strip()
-            if m_name in ("export_pdf", "export_word", "export_html_report") and m_name in _REGISTERED_TOOLS:
+            if m_name in ("export_pdf", "export_word", "export_html_report", "export_pptx", "export_xlsx_fast") and m_name in _REGISTERED_TOOLS:
                 args = act.get("args", {})
                 direct = dict(args) if isinstance(args, dict) else {}
                 direct.update({k:v for k,v in act.items() if k not in ("action", "method", "args")})

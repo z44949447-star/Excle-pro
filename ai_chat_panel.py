@@ -217,6 +217,13 @@ def read_attached_file_text(file_path: str) -> str:
         return text
     if low.endswith(".xlsx"):
         try:
+            from fast_xlsx import workbook_to_text
+            fast_text = workbook_to_text(file_path)
+            if fast_text:
+                return fast_text
+        except Exception:
+            pass
+        try:
             import openpyxl
             wb = openpyxl.load_workbook(file_path, data_only=True)
             sections: list[str] = []

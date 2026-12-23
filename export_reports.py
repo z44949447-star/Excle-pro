@@ -51,6 +51,15 @@ try:
 except ImportError:
     HAS_DOCX = False
 
+try:
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor as PptxRGBColor
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+    from pptx.util import Inches, Pt as PptxPt
+    HAS_PPTX = True
+except ImportError:
+    HAS_PPTX = False
+
 
 EXPORTS_DIR = os.path.join(get_base_dir(), "exports")
 
@@ -199,6 +208,163 @@ def export_to_word(
         return False, (
             "تعذر الحفظ لأن الملف مفتوح حالياً في برنامج Word. أغلقه ثم أعد المحاولة."
             if ar else "File is currently open in Word. Close it and try again."
+        )
+    except Exception as e:
+        return False, str(e)
+
+
+# ==============================================================================
+# 1.5 إنشاء وتصدير عرض PowerPoint (.pptx) عبر python-pptx
+# ==============================================================================
+
+PPTX_MAX_COLS_PER_SLIDE = 8
+PPTX_MAX_ROWS_PER_SLIDE = 12
+PPTX_MAX_TABLE_SLIDES = 25
+
+
+def _set_pptx_rtl_paragraph(paragraph, rtl: bool) -> None:
+    if not rtl:
+        return
+    paragraph.alignment = PP_ALIGN.RIGHT
+    try:
+        paragraph._p.get_or_add_pPr().set("rtl", "1")
+    except Exception:
+        pass
+
+
+def _style_pptx_cell(cell, text: str, rtl: bool, header: bool, bg_hex: str = "") -> None:
+    cell.text = str(text or "")
+    cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+    try:
+        cell.margin_left = Inches(0.05)
+        cell.margin_right = Inches(0.05)
+        cell.margin_top = Inches(0.02)
+        cell.margin_bottom = Inches(0.02)
+    except Exception:
+        pass
+    if bg_hex:
+        try:
+            cell.fill.solid()
+            cell.fill.fore_color.rgb = PptxRGBColor.from_string(bg_hex.lstrip("#"))
+        except Exception:
+            pass
+    for paragraph in cell.text_frame.paragraphs:
+        _set_pptx_rtl_paragraph(paragraph, rtl)
+        for run in paragraph.runs:
+            run.font.name = "Tahoma"
+            run.font.size = PptxPt(14 if header else 11)
+            if header:
+                run.font.bold = True
+                run.font.color.rgb = PptxRGBColor(0xFF, 0xFF, 0xFF)
+
+
+def export_to_pptx(
+    editor,
+    path: str | None = None,
+    title: str = "",
+    notes: str = "",
+) -> tuple[bool, str]:
+    """إنشاء عرض PowerPoint من الورقة النشطة (جدول موزع على شرائح) مع دعم العربية."""
+    ar = (editor.lang == "ar")
+    if not HAS_PPTX:
+        msg = ("مكتبة python-pptx غير مثبتة. شغّل: pip install python-pptx" if ar
+               else "Install python-pptx: pip install python-pptx")
+        return False, msg
+    try:
+        out_path = _resolve_export_path(path, "presentation", ".pptx")
+        prs = Presentation()
+        prs.slide_width = Inches(13.333)
+        prs.slide_height = Inches(7.5)
+        slide_w, slide_h = prs.slide_width, prs.slide_height
+
+        doc_title = str(title or "").strip() or ("عرض تقديمي" if ar else "Presentation")
+        # شريحة العنوان
+        title_slide = prs.slides.add_slide(prs.slide_layouts[0])
+        title_slide.shapes.title.text = doc_title
+        for paragraph in title_slide.shapes.title.text_frame.paragraphs:
+            _set_pptx_rtl_paragraph(paragraph, ar)
+            for run in paragraph.runs:
+                run.font.name = "Tahoma"
+        subtitle_parts = [datetime.datetime.now().strftime("%Y-%m-%d %H:%M")]
+        clean_notes = str(notes or "").strip()
+        if clean_notes:
+            subtitle_parts.append(clean_notes[:500])
+        try:
+            subtitle = title_slide.placeholders[1]
+            subtitle.text = "\n".join(subtitle_parts)
+            for paragraph in subtitle.text_frame.paragraphs:
+                _set_pptx_rtl_paragraph(paragraph, ar)
+                for run in paragraph.runs:
+                    run.font.name = "Tahoma"
+        except Exception:
+            pass
+
+        matrix = _extract_used_table_matrix(editor.current_table())
+        if matrix:
+            has_header = len(matrix) > 1
+            header = matrix[0] if has_header else []
+            data_rows = matrix[1:] if has_header else matrix
+            total_cols = max((len(r) for r in matrix), default=0)
+            col_starts = list(range(0, total_cols, PPTX_MAX_COLS_PER_SLIDE))
+            slides_added = 0
+            truncated = False
+            for col_start in col_starts:
+                col_end = col_start + PPTX_MAX_COLS_PER_SLIDE
+                row_chunks: list[list[list[str]]] = []
+                if not data_rows:
+                    row_chunks = [[]]
+                else:
+                    for i in range(0, len(data_rows), PPTX_MAX_ROWS_PER_SLIDE):
+                        row_chunks.append(data_rows[i:i + PPTX_MAX_ROWS_PER_SLIDE])
+                for chunk_idx, chunk in enumerate(row_chunks):
+                    if slides_added >= PPTX_MAX_TABLE_SLIDES:
+                        truncated = True
+                        break
+                    slide = prs.slides.add_slide(prs.slide_layouts[5])
+                    slide.shapes.title.text = doc_title
+                    for paragraph in slide.shapes.title.text_frame.paragraphs:
+                        _set_pptx_rtl_paragraph(paragraph, ar)
+                        for run in paragraph.runs:
+                            run.font.name = "Tahoma"
+                            run.font.size = PptxPt(20)
+                            run.font.bold = True
+                    page_no = len(prs.slides) - 1
+                    slide.shapes.title.text = f"{doc_title} — {page_no}"
+
+                    table_rows = ([header] if has_header else []) + list(chunk)
+                    if not table_rows:
+                        continue
+                    n_cols = max(1, col_end - col_start)
+                    left, top = Inches(0.35), Inches(1.25)
+                    width = slide_w - Inches(0.7)
+                    height = slide_h - Inches(1.65)
+                    shape = slide.shapes.add_table(len(table_rows), n_cols, left, top, width, height)
+                    tbl = shape.table
+                    for r_idx, row_vals in enumerate(table_rows):
+                        is_header = has_header and r_idx == 0
+                        for c_idx in range(n_cols):
+                            src_c = col_start + c_idx
+                            val = row_vals[src_c] if src_c < len(row_vals) else ""
+                            bg = "064E3B" if is_header else ("F1F5F9" if r_idx % 2 == 0 else "FFFFFF")
+                            _style_pptx_cell(tbl.cell(r_idx, c_idx), val, ar, is_header, bg)
+                    slides_added += 1
+                if truncated:
+                    break
+            if truncated:
+                try:
+                    note_slide = prs.slides.add_slide(prs.slide_layouts[5])
+                    note_slide.shapes.title.text = "ملاحظة" if ar else "Note"
+                    if ar:
+                        note_slide.shapes.title.text = "⚠️ تم اقتطاع العرض لطول الجدول؛ صدّر Excel أو PDF لكل الصفوف."
+                except Exception:
+                    pass
+
+        prs.save(out_path)
+        return True, out_path
+    except PermissionError:
+        return False, (
+            "تعذر الحفظ لأن الملف مفتوح حالياً في PowerPoint. أغلقه ثم أعد المحاولة."
+            if ar else "File is currently open in PowerPoint. Close it and try again."
         )
     except Exception as e:
         return False, str(e)
@@ -560,6 +726,16 @@ def _ask_and_export(editor, kind: str) -> None:
         if p:
             ok, res = export_sheet_png(editor, p)
             QMessageBox.information(editor, "PNG", f"{saved_prefix}{res}" if ok else res)
+    elif kind == "pptx":
+        p, _ = QFileDialog.getSaveFileName(editor, "تصدير إلى PowerPoint" if ar else "Export PowerPoint", "presentation.pptx", "PowerPoint (*.pptx)")
+        if p:
+            ok, res = export_to_pptx(editor, p)
+            QMessageBox.information(editor, "PowerPoint", f"{saved_prefix}{res}" if ok else res)
+    elif kind == "fast_xlsx":
+        p, _ = QFileDialog.getSaveFileName(editor, "تصدير Excel سريع" if ar else "Fast Excel Export", "workbook.xlsx", "Excel (*.xlsx)")
+        if p:
+            ok, res = _export_fast_xlsx(editor, p)
+            QMessageBox.information(editor, "Excel", f"{saved_prefix}{res}" if ok else res)
 
 
 def _open_export_menu(editor, anchor_btn: QPushButton) -> None:
@@ -567,8 +743,10 @@ def _open_export_menu(editor, anchor_btn: QPushButton) -> None:
     menu = QMenu(editor)
     a_word = menu.addAction("📄 تصدير إلى Word (.docx)" if ar else "📄 Export to Word (.docx)")
     a_pdf = menu.addAction("📕 تصدير PDF احترافي" if ar else "📕 Export Professional PDF")
+    a_pptx = menu.addAction("🎞️ تصدير عرض PowerPoint (.pptx)" if ar else "🎞️ Export PowerPoint (.pptx)")
     a_html = menu.addAction("🌐 تقرير HTML تنفيذي" if ar else "🌐 Executive HTML Report")
     a_png = menu.addAction("🖼️ حفظ الجدول كصورة PNG" if ar else "🖼️ Save Sheet as PNG")
+    a_fast = menu.addAction("⚡ تصدير Excel سريع (قيم ومعادلات)" if ar else "⚡ Fast Excel Export (values & formulas)")
     menu.addSeparator()
     a_paste = menu.addAction("📋 لصق ذكي من الحافظة -> جدول" if ar else "📋 Smart Paste Clipboard -> Table")
     a_diff = menu.addAction("🔍 مقارنة ورقتين (Sheet Diff)" if ar else "🔍 Compare Two Sheets")
@@ -576,8 +754,10 @@ def _open_export_menu(editor, anchor_btn: QPushButton) -> None:
     chosen = menu.exec(anchor_btn.mapToGlobal(QPoint(0, anchor_btn.height() + 4)))
     if chosen == a_word: _ask_and_export(editor, "word")
     elif chosen == a_pdf: _ask_and_export(editor, "pdf")
+    elif chosen == a_pptx: _ask_and_export(editor, "pptx")
     elif chosen == a_html: _ask_and_export(editor, "html")
     elif chosen == a_png: _ask_and_export(editor, "png")
+    elif chosen == a_fast: _ask_and_export(editor, "fast_xlsx")
     elif chosen == a_paste: smart_paste_clipboard_to_table(editor)
     elif chosen == a_diff: SheetDiffDialog(editor, editor).exec()
 
@@ -611,6 +791,35 @@ def _ai_export_html(ed, act: dict) -> None:
     if hasattr(ed, "ai_panel"):
         lbl = ("تم إنشاء تقرير HTML:" if ar else "HTML report created:") if ok else ""
         ed.ai_panel._append_bubble("assistant" if ok else "error", f"🌐 {lbl}\n{res}".strip())
+
+
+def _export_fast_xlsx(editor, path: str) -> tuple[bool, str]:
+    ar = (editor.lang == "ar")
+    try:
+        from fast_xlsx import export_workbook_fast_xlsx
+        out = export_workbook_fast_xlsx(editor, path)
+        return True, out
+    except PermissionError:
+        return False, ("تعذر الحفظ لأن الملف مفتوح في Excel. أغلقه ثم أعد المحاولة." if ar
+                       else "File is open in Excel. Close it and try again.")
+    except Exception as e:
+        return False, str(e)
+
+
+def _ai_export_pptx(ed, act: dict) -> None:
+    ar = (ed.lang == "ar")
+    ok, res = export_to_pptx(ed, act.get("filename"), str(act.get("title") or ""), str(act.get("notes") or ""))
+    if hasattr(ed, "ai_panel"):
+        lbl = ("تم إنشاء عرض PowerPoint:" if ar else "PowerPoint created:") if ok else ""
+        ed.ai_panel._append_bubble("assistant" if ok else "error", f"🎞️ {lbl}\n{res}".strip())
+
+
+def _ai_export_fast_xlsx(ed, act: dict) -> None:
+    ar = (ed.lang == "ar")
+    ok, res = _export_fast_xlsx(ed, str(act.get("filename") or "workbook.xlsx"))
+    if hasattr(ed, "ai_panel"):
+        lbl = ("تم تصدير Excel سريعاً:" if ar else "Fast Excel export created:") if ok else ""
+        ed.ai_panel._append_bubble("assistant" if ok else "error", f"⚡ {lbl}\n{res}".strip())
 
 
 def _ai_compare_sheets(ed, act: dict) -> None:
@@ -653,6 +862,8 @@ def _attach_export_ui(editor) -> None:
         editor._command_registry.extend([
             ("تصدير وورد word docx", lambda: _ask_and_export(editor, "word")),
             ("تصدير بي دي اف pdf", lambda: _ask_and_export(editor, "pdf")),
+            ("تصدير بوربوينت powerpoint pptx", lambda: _ask_and_export(editor, "pptx")),
+            ("تصدير اكسل سريع xlsx", lambda: _ask_and_export(editor, "fast_xlsx")),
             ("تقرير ويب html", lambda: _ask_and_export(editor, "html")),
             ("مقارنة ورقتين sheet diff", lambda: SheetDiffDialog(editor, editor).exec()),
             ("لصق ذكي smart paste", lambda: smart_paste_clipboard_to_table(editor)),
@@ -680,6 +891,10 @@ def enable_export_reports(editor_cls) -> None:
                          {"title": "عنوان التقرير", "notes": "ملاحظات", "filename": "report.pdf"}, _ai_export_pdf)
         register_ai_tool("export_html_report", "إنشاء تقرير HTML تنفيذي أنيق",
                          {"title": "عنوان التقرير", "notes": "ملخص", "filename": "report.html"}, _ai_export_html)
+        register_ai_tool("export_pptx", "إنشاء عرض PowerPoint (.pptx) من الورقة النشطة مع دعم العربية",
+                         {"title": "عنوان العرض", "notes": "ملاحظات", "filename": "presentation.pptx"}, _ai_export_pptx)
+        register_ai_tool("export_xlsx_fast", "تصدير سريع للمصنف بصيغة xlsx عبر xlsxwriter (قيم ومعادلات بدون تنسيقات)",
+                         {"filename": "workbook.xlsx"}, _ai_export_fast_xlsx)
         register_ai_tool("compare_sheets", "مقارنة ورقتين وتلوين الخلايا المختلفة",
                          {"sheet1": "ورقة 1", "sheet2": "ورقة 2"}, _ai_compare_sheets)
 

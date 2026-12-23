@@ -16,3 +16,8 @@ psutil>=5.9
 
 # Advanced formula engine (assistant; the app falls back to formulas_engine.py if unavailable)
 formualizer>=0.18
+
+# Fast Excel reading/export and PowerPoint export
+python-calamine>=0.5
+xlsxwriter>=3.1
+python-pptx>=1.0

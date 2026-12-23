@@ -15,6 +15,8 @@ jobs:
   build-and-test-windows:
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,6 +32,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install pyinstaller
           pip install -r requirements.txt
+
+      - name: Smoke test Formualizer bridge
+        shell: pwsh
+        run: |
+          python -c "import formualizer_bridge as fb; assert fb.is_available(), 'formualizer is not installed'; print('Formualizer bridge ready')"
+          python -m py_compile formualizer_bridge.py ai_tool_registry.py tools_registry.py ai_bridge.py
 
       - name: Detect entry point
         shell: pwsh
@@ -201,6 +209,35 @@ jobs:
           name: SmartExcelPro-EXE
           path: dist/SmartExcelPro.exe
           if-no-files-found: error
+
+      - name: Create source code ZIP (separate from the app)
+        shell: pwsh
+        run: |
+          git archive --format=zip -o SmartExcelPro-Source.zip HEAD -- . ':(exclude).ci-status'
+          if (-not (Test-Path 'SmartExcelPro-Source.zip')) { throw 'Source ZIP was not created.' }
+          Write-Host ("Source archive: {0:N1} KB" -f ((Get-Item 'SmartExcelPro-Source.zip').Length / 1KB))
+
+      - name: Upload source code ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartExcelPro-Source
+          path: SmartExcelPro-Source.zip
+          if-no-files-found: error
+
+      - name: Publish source ZIP to a separate GitHub Release
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view smartexcelpro-source *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create smartexcelpro-source SmartExcelPro-Source.zip --title 'SmartExcelPro Source Code' --notes 'Source code archive (ZIP), published separately from the application builds.' --target ${{ github.sha }}
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to create source release.' }
+          } else {
+            gh release upload smartexcelpro-source SmartExcelPro-Source.zip --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to upload source ZIP.' }
+          }
 
   publish-ci-status:
     needs: build-and-test-windows

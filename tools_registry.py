@@ -593,6 +593,28 @@ def validate_and_fix_actions(
                 "cell": norm_cell,
                 "mode": mode if mode in ("values", "formulas", "both") else "both",
             }
+        elif kind == "evaluate_formula_advanced":
+            raw_formula = fixed.get("formula")
+            formula = str(raw_formula).strip() if isinstance(raw_formula, str) else ""
+            if not formula or len(formula) > 2000:
+                warnings.append("تم تجاهل evaluate_formula_advanced لعدم وجود صيغة صالحة أو لأنها أطول من الحد.")
+                continue
+            if not formula.startswith("="):
+                formula = "=" + formula
+            engine = str(fixed.get("engine", "auto")).strip().lower()
+            cleaned = {
+                "action": kind,
+                "formula": formula,
+                "engine": engine if engine in ("auto", "formualizer", "app") else "auto",
+            }
+            raw_cell = fixed.get("cell")
+            if raw_cell:
+                norm_cell = _normalize_cell_ref(raw_cell, allow_range=False)
+                if norm_cell:
+                    cleaned["cell"] = norm_cell
+                else:
+                    warnings.append(f"تم تجاهل الخلية غير الصالحة في evaluate_formula_advanced: {raw_cell}")
+            fixed = cleaned
         elif kind in ("app_state", "list_ai_tools"):
             for extra_key in [k for k in fixed if k != "action"]:
                 fixed.pop(extra_key, None)

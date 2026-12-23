@@ -13,3 +13,6 @@ pdfplumber>=0.11
 edge-tts>=6.1
 keyring>=24.0
 psutil>=5.9
+
+# Advanced formula engine (assistant; the app falls back to formulas_engine.py if unavailable)
+formualizer>=0.18

@@ -14,6 +14,11 @@ edge-tts>=6.1
 keyring>=24.0
 psutil>=5.9
 
+# Web search and page reading (DuckDuckGo via ddgs, readable page text, HTTP client)
+ddgs>=9.0
+trafilatura>=2.0
+httpx>=0.27
+
 # Advanced formula engine (assistant; the app falls back to formulas_engine.py if unavailable)
 formualizer>=0.18
 

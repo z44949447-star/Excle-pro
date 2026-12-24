@@ -43,7 +43,9 @@ jobs:
         run: |
           python -c "import formualizer_bridge as fb; assert fb.is_available(), 'formualizer is not installed'; print('Formualizer bridge ready')"
           python -c "import fast_xlsx, export_reports, python_calamine, xlsxwriter, pptx; assert fast_xlsx.HAS_CALAMINE and fast_xlsx.HAS_XLSXWRITER and export_reports.HAS_PPTX; print('Fast IO and PowerPoint export ready')"
-          python -m py_compile formualizer_bridge.py fast_xlsx.py ai_tool_registry.py tools_registry.py ai_bridge.py export_reports.py
+          python -c "import ddgs, trafilatura, httpx, net_retry, web_search_service, ai_tool_registry, mcp_server; assert trafilatura.extract('<html><body><p>hello</p></body></html>'); assert web_search_service.rewrite_query('ابحث عن أسعار الذهب') == 'أسعار الذهب'; assert ai_tool_registry.search_tools('لون الخلفية'); print('Retry, search and MCP ready')"
+          python -c "import mcp_server, json; r = mcp_server.handle_message({'jsonrpc':'2.0','id':1,'method':'tools/list'}); assert len(r['result']['tools']) == 5; r = mcp_server.handle_message({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'search_ai_tools','arguments':{'query':'لون'}}}); assert r['result']['content'][0]['text']; print('MCP server ready')"
+          python -m py_compile formualizer_bridge.py fast_xlsx.py ai_tool_registry.py tools_registry.py ai_bridge.py export_reports.py net_retry.py web_search_service.py mcp_server.py ai_settings.py ai_worker.py
 
       - name: Detect entry point
         shell: pwsh
@@ -153,7 +155,13 @@ jobs:
           $pyiArgs = @(
             '--noconfirm', '--clean', '--onefile', '--windowed', '--name', 'SmartExcelPro',
             '--distpath', 'dist', '--workpath', 'build', '--specpath', 'build',
-            '--paths', $root
+            '--paths', $root,
+            '--collect-all', 'trafilatura',
+            '--hidden-import', 'ddgs',
+            '--hidden-import', 'primp',
+            '--hidden-import', 'httpx',
+            '--hidden-import', 'httpcore',
+            '--hidden-import', 'h11'
           ) + $dataArgs + @(
             '--exclude-module', 'PySide6.QtWebEngineCore',
             '--exclude-module', 'PySide6.QtWebEngineWidgets',

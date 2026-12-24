@@ -12,7 +12,9 @@ import datetime
 from decimal import Decimal, InvalidOperation
 import json
 import os
+import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 import uuid
 
 from PySide6.QtCore import QThread, Qt, Signal
@@ -35,7 +37,9 @@ from PySide6.QtWidgets import (
 )
 
 from i18n import is_rtl
+from net_retry import HttpStatusError, is_retryable, is_transient_error, retry_call
 from theme_icons import get_dialog_stylesheet, load_app_settings, resolve_user_file
+from web_search_service import get_brave_key, set_brave_key
 
 try:
     import keyring
@@ -211,8 +215,53 @@ def _safe_save_json(path: str, data) -> bool:
 
 
 def _is_valid_http_url(url: str) -> bool:
-    low = (url or "").strip().lower()
-    return low.startswith("http://") or low.startswith("https://")
+    """تحقق صارم من رابط http/https: بروتوكول، مضيف، ولا مسافات أو بيانات دخول."""
+    if not isinstance(url, str):
+        return False
+    raw = url.strip()
+    if not raw or len(raw) > 2048 or any(ord(c) <= 32 or ord(c) == 127 for c in raw):
+        return False
+    try:
+        parts = urlsplit(raw)
+        if parts.scheme.lower() not in ("http", "https"):
+            return False
+        if not parts.hostname or parts.username is not None or parts.password is not None:
+            return False
+        _ = parts.port  # يرفع ValueError إذا كان المنفذ غير صالح
+        return True
+    except ValueError:
+        return False
+
+
+def validate_api_key(provider_id: str, api_key: str) -> tuple[bool, str]:
+    """تحقق من مفتاح API قبل الحفظ: طول معقول، بلا مسافات داخلية، وبادئة تطابق المزود."""
+    key = (api_key or "").strip()
+    if not key:
+        return True, ""
+    if len(key) > 512:
+        return False, "مفتاح API طويل جداً (الحد 512 حرفاً)."
+    if any(ord(c) <= 32 or ord(c) == 127 for c in key):
+        return False, "مفتاح API يحتوي مسافات أو رموزاً غير صالحة."
+    if provider_id != "custom":
+        guessed = guess_provider_from_key(key)
+        if guessed and guessed != provider_id:
+            p_name = next((lbl for pid, lbl in PROVIDERS if pid == guessed), guessed)
+            return False, (
+                f"هذا المفتاح يخص ({p_name}) وليس مزوداً آخر. اختر المزود الصحيح من القائمة أولاً."
+            )
+    return True, ""
+
+
+def validate_model_id(model_id: str) -> tuple[bool, str]:
+    """تحقق من معرّف النموذج: غير فارغ، بلا مسافات أو رموز تحكم، وضمن الحد."""
+    mid = (model_id or "").strip()
+    if not mid:
+        return False, "يرجى كتابة اسم الموديل."
+    if len(mid) > 200:
+        return False, "اسم الموديل طويل جداً (الحد 200 حرف)."
+    if any(ord(c) <= 32 or ord(c) == 127 for c in mid):
+        return False, "اسم الموديل لا يجب أن يحتوي مسافات أو رموز تحكم."
+    return True, ""
 
 
 def guess_provider_from_key(api_key: str) -> str | None:
@@ -530,16 +579,30 @@ def fetch_provider_models(provider: str, api_key: str, base_url: str) -> tuple[b
 
 
 def _http_get_json(url: str, headers: dict) -> dict:
-    if HAS_REQUESTS:
-        with requests.get(url, headers=headers, timeout=(10, 30)) as resp:
-            resp.raise_for_status()
-            data = resp.json()
-            if not isinstance(data, dict):
-                raise ValueError("Invalid models response")
-            return data
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read().decode("utf-8", errors="replace"))
+    def _attempt() -> dict:
+        if HAS_REQUESTS:
+            with requests.get(url, headers=headers, timeout=(10, 30)) as resp:
+                if resp.status_code >= 400:
+                    raise HttpStatusError(resp.status_code, resp.text[:500])
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise ValueError("Invalid JSON from provider") from exc
+        else:
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    data = json.loads(r.read().decode("utf-8", errors="replace"))
+            except urllib.error.HTTPError as exc:
+                raise HttpStatusError(exc.code, "") from exc
+        if not isinstance(data, dict):
+            raise ValueError("Invalid models response")
+        return data
+
+    def _retryable(exc: BaseException) -> bool:
+        return is_transient_error(exc) or (isinstance(exc, HttpStatusError) and is_retryable(exc))
+
+    return retry_call(_attempt, attempts=3, retry_if=_retryable)
 
 
 class _FetchModelsWorker(QThread):
@@ -702,6 +765,28 @@ class AISettingsDialog(QDialog):
         form.addRow(self.lbl_base_url, self.txt_base_url)
         form.addRow("", self.chk_custom_vision)
         layout.addWidget(box)
+
+        # إعدادات بحث الويب الاختيارية (DuckDuckGo يعمل دون مفتاح؛ Brave اختياري).
+        search_box = QFrame(self)
+        search_box.setProperty("class", "SectionBox")
+        search_form = QFormLayout(search_box)
+        search_form.setSpacing(10)
+        self.txt_brave_key = QLineEdit(search_box)
+        self.txt_brave_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.txt_brave_key.setClearButtonEnabled(True)
+        self.txt_brave_key.setPlaceholderText(
+            "اختياري — مفتاح Brave Search (bc-...)" if ar else "Optional — Brave Search key (bc-...)"
+        )
+        self.txt_brave_key.setText(get_brave_key(use_env=False))
+        search_form.addRow("بحث الويب — Brave:" if ar else "Web search — Brave:", self.txt_brave_key)
+        search_note = QLabel(
+            "البحث يعمل افتراضياً عبر DuckDuckGo دون مفتاح. أضف مفتاح Brave هنا لتحسين النتائج (يُحفظ مشفراً في Keyring)."
+            if ar else "Search uses DuckDuckGo by default without a key. Add a Brave key here for better results (stored encrypted in Keyring).",
+            search_box,
+        )
+        search_note.setWordWrap(True)
+        search_form.addRow("", search_note)
+        layout.addWidget(search_box)
 
         if not HAS_KEYRING:
             warn_lbl = QLabel("⚠️ مكتبة keyring غير مثبتة! شغّل: pip install keyring" if ar else "⚠️ Run: pip install keyring", self)
@@ -972,8 +1057,14 @@ class AISettingsDialog(QDialog):
         api_key = self.txt_api_key.text().strip()
         base_url = self.txt_base_url.text().strip()
 
-        if not model:
-            QMessageBox.warning(self, "تنبيه" if ar else "Warning", "يرجى كتابة اسم الموديل." if ar else "Please enter a model name.")
+        ok_model, model_err = validate_model_id(model)
+        if not ok_model:
+            QMessageBox.warning(self, "تنبيه" if ar else "Warning", model_err)
+            return
+
+        ok_key, key_err = validate_api_key(pid, api_key)
+        if not ok_key:
+            QMessageBox.warning(self, "تنبيه" if ar else "Warning", key_err)
             return
 
         if pid == "custom" and not _is_valid_http_url(base_url):
@@ -1002,6 +1093,19 @@ class AISettingsDialog(QDialog):
             if not ok:
                 QMessageBox.warning(self, "Keyring", err)
                 return
+
+        brave_key = self.txt_brave_key.text().strip() if hasattr(self, "txt_brave_key") else ""
+        saved_brave = get_brave_key(use_env=False)
+        if brave_key or saved_brave:
+            if not HAS_KEYRING:
+                if brave_key:
+                    QMessageBox.warning(self, "Keyring", "مكتبة keyring غير مثبتة؛ لم يُحفظ مفتاح Brave.")
+                    return
+            else:
+                ok_b, err_b = set_brave_key(brave_key)
+                if not ok_b:
+                    QMessageBox.warning(self, "Keyring", err_b)
+                    return
 
         self.ai_cfg["provider"] = pid
         self.ai_cfg.setdefault("models", {})[pid] = model

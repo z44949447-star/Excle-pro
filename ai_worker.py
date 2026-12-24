@@ -27,6 +27,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QThread, Qt, Signal
 from PySide6.QtGui import QImage
 
 from ai_settings import PROVIDER_BASE_URLS, get_provider_base_url
+from net_retry import RETRYABLE_HTTP, is_transient_error, retry_call
 from theme_icons import get_base_dir
 from web_search_service import SearchResult, format_sources, google_sources, resolve_query, search_web
 
@@ -525,18 +526,36 @@ class AIChatWorker(QThread):
                 self.error_occurred.emit(f"تفاصيل الخطأ:\n{e}" if self.lang == "ar" else f"Error details:\n{e}")
 
     def _raw_post_json(self, url: str, payload: dict, headers: dict[str, str], timeout: int = 60) -> dict:
-        if self._cancelled:
-            return {}
-        sess = _get_http_session()
-        if sess is not None:
-            resp = sess.post(url, json=payload, headers=headers, timeout=(12, timeout))
-            if resp.status_code >= 400:
-                raise _CustomHttpError(resp.status_code, resp.text)
-            return resp.json()
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+        def _attempt() -> dict:
+            if self._cancelled:
+                return {}
+            sess = _get_http_session()
+            if sess is not None:
+                resp = sess.post(url, json=payload, headers=headers, timeout=(12, timeout))
+                if resp.status_code >= 400:
+                    raise _CustomHttpError(resp.status_code, resp.text)
+                data = resp.json()
+            else:
+                encoded = json.dumps(payload).encode("utf-8")
+                req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                raise ValueError("Unexpected API response (expected a JSON object).")
+            return data
+
+        def _retryable(exc: BaseException) -> bool:
+            # لا نعيد المحاولة عند انتهاء مهلة القراءة (قد يعني رداً بطيئاً يُحسب مرتين) ولا عند 429 (ليتدخل تبديل النماذج فوراً).
+            if HAS_REQUESTS and isinstance(exc, requests.exceptions.ReadTimeout):
+                return False
+            if isinstance(exc, (TimeoutError, socket.timeout)):
+                return False
+            code = getattr(exc, "code", None)
+            return code != 429 and (is_transient_error(exc) or code in RETRYABLE_HTTP)
+
+        return retry_call(
+            _attempt, attempts=3, cancelled=lambda: self._cancelled, retry_if=_retryable,
+        )
 
     def _post_json(self, url: str, payload: dict, headers: dict[str, str], timeout: int = 60) -> dict:
         result = self.web_search_result
@@ -859,18 +878,33 @@ class AIImageGenWorker(QThread):
         self._cancelled = True
 
     def _post_img_json(self, url: str, payload: dict, headers: dict, timeout: int = 90) -> tuple[int, dict, str]:
-        if self._cancelled:
-            return 0, {}, ""
-        sess = _get_http_session()
-        if sess is not None:
-            resp = sess.post(url, json=payload, headers=headers, timeout=(12, timeout))
-            if resp.status_code >= 400:
-                return resp.status_code, {}, resp.text
-            return resp.status_code, resp.json(), ""
-        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        try:
+        def _attempt() -> tuple[int, dict, str]:
+            if self._cancelled:
+                return 0, {}, ""
+            sess = _get_http_session()
+            if sess is not None:
+                resp = sess.post(url, json=payload, headers=headers, timeout=(12, timeout))
+                if resp.status_code >= 400:
+                    raise _CustomHttpError(resp.status_code, resp.text)
+                return resp.status_code, resp.json(), ""
+            req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status, json.loads(r.read().decode("utf-8", errors="replace")), ""
+
+        def _retryable(exc: BaseException) -> bool:
+            if HAS_REQUESTS and isinstance(exc, requests.exceptions.ReadTimeout):
+                return False
+            if isinstance(exc, (TimeoutError, socket.timeout)):
+                return False
+            code = getattr(exc, "code", None)
+            return code != 429 and (is_transient_error(exc) or code in RETRYABLE_HTTP)
+
+        try:
+            return retry_call(
+                _attempt, attempts=3, cancelled=lambda: self._cancelled, retry_if=_retryable,
+            )
+        except _CustomHttpError as e:
+            return e.code, {}, e.body
         except urllib.error.HTTPError as e:
             body = ""
             try:

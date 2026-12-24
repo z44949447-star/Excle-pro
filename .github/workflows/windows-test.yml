@@ -245,6 +245,25 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Failed to upload source ZIP.' }
           }
 
+      - name: Publish EXE to GitHub Release (latest build)
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_source_release == 'true')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = Get-Item 'dist\SmartExcelPro.exe'
+          if ($exe.Length -gt 170MB) { throw "SmartExcelPro.exe is too large: $($exe.Length) bytes" }
+          $notes = 'Latest Windows build of SmartExcelPro. Built automatically from commit ${{ github.sha }} by GitHub Actions.'
+          gh release view smartexcelpro-latest *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create smartexcelpro-latest $exe.FullName --title 'SmartExcelPro - Latest Build' --notes $notes --target ${{ github.sha }} --latest
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to create app release.' }
+          } else {
+            gh release edit smartexcelpro-latest --notes $notes --target ${{ github.sha }} --latest
+            gh release upload smartexcelpro-latest $exe.FullName --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to upload EXE.' }
+          }
+
   publish-ci-status:
     needs: build-and-test-windows
     if: always()

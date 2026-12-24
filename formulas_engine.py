@@ -1858,23 +1858,68 @@ class _ExprParser:
         return left
 
     def _compare(self, a: Any, b: Any, op: str) -> bool:
-        try:
-            fa, fb = _to_float(a), _to_float(b)
-            close = math.isclose(fa, fb, rel_tol=1e-12, abs_tol=1e-12)
-            if op in ("=", "=="): return close
-            if op in ("<>", "!="): return not close
-            if op == "<": return fa < fb
-            if op == ">": return fa > fb
-            if op == "<=": return fa <= fb
-            if op == ">=": return fa >= fb
-        except _FormulaEvalError:
-            sa, sb = _format_result(a).lower(), _format_result(b).lower()
-            if op in ("=", "=="): return sa == sb
-            if op in ("<>", "!="): return sa != sb
-            if op == "<": return sa < sb
-            if op == ">": return sa > sb
-            if op == "<=": return sa <= sb
-            if op == ">=": return sa >= sb
+        # Excel type rules: numbers < text < logicals for ordering, and values of
+        # different types are never equal (e.g. 1="1" is FALSE, "10">"9" FALSE).
+        def _kind(v: Any) -> int:
+            if isinstance(v, bool):
+                return 3
+            if isinstance(v, (int, float)):
+                return 1
+            if v is None or (isinstance(v, str) and v == ""):
+                return 0
+            return 2
+
+        ka, kb = _kind(a), _kind(b)
+        if ka == 0 and kb == 0:
+            return op in ("=", "==", "<=", ">=")
+        # A blank cell behaves like 0, "" or FALSE depending on the other side.
+        if ka == 0:
+            ka = kb
+            a = 0.0 if kb == 1 else ("" if kb == 2 else False)
+        elif kb == 0:
+            kb = ka
+            b = 0.0 if ka == 1 else ("" if ka == 2 else False)
+
+        if ka == kb:
+            if ka == 1:
+                fa, fb = float(a), float(b)
+                close = math.isclose(fa, fb, rel_tol=1e-12, abs_tol=1e-12)
+                if op in ("=", "=="): return close
+                if op in ("<>", "!="): return not close
+                if op == "<": return fa < fb
+                if op == ">": return fa > fb
+                if op == "<=": return fa <= fb
+                if op == ">=": return fa >= fb
+            elif ka == 2:
+                sa, sb = _format_result(a).lower(), _format_result(b).lower()
+                if op in ("=", "=="): return sa == sb
+                if op in ("<>", "!="): return sa != sb
+                if op == "<": return sa < sb
+                if op == ">": return sa > sb
+                if op == "<=": return sa <= sb
+                if op == ">=": return sa >= sb
+            else:
+                ba, bb = bool(a), bool(b)
+                if op in ("=", "=="): return ba == bb
+                if op in ("<>", "!="): return ba != bb
+                if op == "<": return (not ba) and bb
+                if op == ">": return ba and (not bb)
+                if op == "<=": return (not ba) or bb
+                if op == ">=": return ba or (not bb)
+            return False
+
+        if op in ("=", "=="):
+            return False
+        if op in ("<>", "!="):
+            return True
+        if op == "<":
+            return ka < kb
+        if op == ">":
+            return ka > kb
+        if op == "<=":
+            return ka <= kb
+        if op == ">=":
+            return ka >= kb
         return False
 
     def parse_concat(self) -> Any:
@@ -1923,17 +1968,21 @@ class _ExprParser:
 
     def parse_power(self) -> Any:
         left = self.parse_unary()
-        self.skip_ws()
-        if self.pos < len(self.s) and self.s[self.pos] == "^":
-            self.pos += 1
-            right = self.parse_power()
-            try:
-                res = math.pow(_to_float(left), _to_float(right))
-                if not math.isfinite(res):
+        # Excel raises powers left to right: 2^3^2 = (2^3)^2 = 64.
+        while True:
+            self.skip_ws()
+            if self.pos < len(self.s) and self.s[self.pos] == "^":
+                self.pos += 1
+                right = self.parse_unary()
+                try:
+                    res = math.pow(_to_float(left), _to_float(right))
+                    if not math.isfinite(res):
+                        raise _FormulaEvalError("#NUM!")
+                    left = res
+                except (ValueError, OverflowError):
                     raise _FormulaEvalError("#NUM!")
-                return res
-            except (ValueError, OverflowError):
-                raise _FormulaEvalError("#NUM!")
+            else:
+                break
         return left
 
     def parse_unary(self) -> Any:
@@ -1942,8 +1991,18 @@ class _ExprParser:
             op = self.s[self.pos]
             self.pos += 1
             val = self.parse_unary()
-            return _to_float(val) if op == "+" else -_to_float(val)
-        return self.parse_primary()
+            val = _to_float(val) if op == "+" else -_to_float(val)
+        else:
+            val = self.parse_primary()
+        # Postfix percent applies to any value, including cell references.
+        while True:
+            self.skip_ws()
+            if self.pos < len(self.s) and self.s[self.pos] == "%":
+                self.pos += 1
+                val = _to_float(val) / 100.0
+            else:
+                break
+        return val
 
     def parse_primary(self) -> Any:
         self.skip_ws()
@@ -2034,7 +2093,7 @@ class _ExprParser:
         while self.pos < len(self.s):
             if self.s.startswith("!=", self.pos):
                 break
-            if self.s[self.pos] in "+-*/^&=<>(),;\"'":
+            if self.s[self.pos] in "+-*/^&=<>(),;\"'%":
                 break
             self.pos += 1
         token = self.s[start:self.pos].strip()

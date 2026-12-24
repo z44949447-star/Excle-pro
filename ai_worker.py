@@ -42,6 +42,7 @@ GENERATED_IMAGES_DIR = os.path.join(get_base_dir(), "generated_images")
 MAX_HISTORY_TURNS = 12
 MAX_SINGLE_PDF_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_INLINE_BYTES = 20 * 1024 * 1024
+WALL_TIME_GRACE_SECONDS = 90  # حد إضافي فوق مهلة القراءة لضمان انتهاء أي طلب عالق
 
 _LIVE_VOICE_ACTIVE = False
 _IMAGE_GEN_MODE_ACTIVE = False
@@ -358,10 +359,10 @@ def _format_http_error_msg(code: int, body: str, lang: str = "ar") -> str:
 
 def _format_network_error_msg(provider: str, details: str, lang: str = "ar") -> str:
     ar = (lang == "ar")
+    if "timed out" in details.lower() or "timeout" in type(details).__name__.lower():
+        return "⏱️ انتهت مهلة الاتصال." if ar else "⏱️ Timed out."
     if provider == "custom":
         return "🌐 تعذر الاتصال بالخادم المحلي (تأكد من تشغيل الخادم)." if ar else "🌐 Local server unreachable."
-    if "timed out" in details.lower():
-        return "⏱️ انتهت مهلة الاتصال." if ar else "⏱️ Timed out."
     return "🌐 لا يوجد اتصال بالإنترنت." if ar else "🌐 No internet connection."
 
 
@@ -489,7 +490,7 @@ class AIChatWorker(QThread):
             elif self.provider in PROVIDER_BASE_URLS:
                 b_url = get_provider_base_url(self.provider)
                 reply = self._call_openai_compatible(
-                    f"{b_url.rstrip('/')}/chat/completions", system_prompt, self.api_key, timeout=60
+                    f"{b_url.rstrip('/')}/chat/completions", system_prompt, self.api_key, timeout=90
                 )
             elif self.provider == "custom":
                 url = self._normalize_custom_url(get_provider_base_url("custom", self.base_url))
@@ -525,16 +526,45 @@ class AIChatWorker(QThread):
             else:
                 self.error_occurred.emit(f"تفاصيل الخطأ:\n{e}" if self.lang == "ar" else f"Error details:\n{e}")
 
+    def _read_http_body(self, resp, deadline: float) -> bytes:
+        """قراءة جسم الرد بحد زمني كلي حتى لا يعلق الطلب إذا أرسل الخادم نبضات إبقاء حياة."""
+        parts: list[bytes] = []
+        try:
+            for chunk in resp.iter_content(chunk_size=8192):
+                if self._cancelled:
+                    return b""
+                if chunk:
+                    parts.append(chunk)
+                if time.monotonic() > deadline:
+                    raise TimeoutError("total request timed out")
+        finally:
+            resp.close()
+        return b"".join(parts)
+
     def _raw_post_json(self, url: str, payload: dict, headers: dict[str, str], timeout: int = 60) -> dict:
+        wall_limit = max(int(timeout), 1) + WALL_TIME_GRACE_SECONDS
+
         def _attempt() -> dict:
             if self._cancelled:
                 return {}
             sess = _get_http_session()
             if sess is not None:
-                resp = sess.post(url, json=payload, headers=headers, timeout=(12, timeout))
-                if resp.status_code >= 400:
-                    raise _CustomHttpError(resp.status_code, resp.text)
-                data = resp.json()
+                deadline = time.monotonic() + wall_limit
+                with sess.post(url, json=payload, headers=headers, timeout=(12, timeout), stream=True) as resp:
+                    if resp.status_code >= 400:
+                        body_bytes = self._read_http_body(resp, min(deadline, time.monotonic() + 30))
+                        if self._cancelled:
+                            return {}
+                        raise _CustomHttpError(resp.status_code, body_bytes.decode("utf-8", errors="replace"))
+                    raw = self._read_http_body(resp, deadline)
+                if not raw:
+                    if self._cancelled:
+                        return {}
+                    raise ValueError("Empty response body.")
+                try:
+                    data = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError as exc:
+                    raise ValueError(f"Invalid JSON response: {raw[:160]!r}") from exc
             else:
                 encoded = json.dumps(payload).encode("utf-8")
                 req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
@@ -738,9 +768,8 @@ class AIChatWorker(QThread):
             else:
                 messages.append({"role": msg["role"], "content": msg["content"]})
 
-        payload: dict = {"model": self.model, "messages": messages}
+        payload: dict = {"model": self.model, "messages": messages, "stream": False}
         if self.provider == "custom":
-            payload["stream"] = False
             path = urllib.parse.urlsplit(url).path.rstrip("/")
             if path in {"/api/chat", "/api/generate"}:
                 # Ollama's native API uses raw base64 images, unlike OpenAI-compatible chat.
@@ -760,6 +789,9 @@ class AIChatWorker(QThread):
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        if self.provider == "openrouter":
+            headers["HTTP-Referer"] = "https://github.com/z44949447-star/Excle-pro"
+            headers["X-Title"] = "SmartExcelPro"
 
         data = self._post_json(url, payload, headers, timeout=timeout)
         if self._cancelled:

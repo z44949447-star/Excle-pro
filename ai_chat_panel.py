@@ -786,6 +786,7 @@ class AIChatPanel(QFrame):
     # إشارات توافق لمنع تكرار الحقن من الملحقات القديمة أثناء التحديث
     _web_search_ui_patched = True
     _has_builtin_pro_ui = True
+    WORKER_WATCHDOG_MS = 330000  # حماية أخيرة: لا تبقى الواجهة عالقة على "جاري الإرسال" أبداً
 
     def __init__(self, theme: str = "pearl_day", lang: str = "ar", parent=None):
         super().__init__(parent)
@@ -812,6 +813,9 @@ class AIChatPanel(QFrame):
         self._last_snapshot: list[dict] = []
         self._last_actions: list[dict] = []
         self._auto_heal_count = 0
+        self._watchdog = QTimer(self)
+        self._watchdog.setSingleShot(True)
+        self._watchdog.timeout.connect(self._on_watchdog_timeout)
 
         self.setMinimumWidth(300)
         self._build_ui()
@@ -1404,6 +1408,7 @@ class AIChatPanel(QFrame):
             self.send_message()
 
     def stop_ai_request(self) -> None:
+        self._watchdog.stop()
         w = self._worker
         self._worker = None
         self._pending_image_prompt = None
@@ -1432,31 +1437,74 @@ class AIChatPanel(QFrame):
         self._append_bubble("error", msg, show_retry_btn=bool(self._last_request_payload))
 
     def _start_chat_worker(self, prompt_for_ai: str, img_path: str | None, file_path: str | None = None) -> None:
+        ar = (self.lang == "ar")
         self.history.append({"role": "user", "content": prompt_for_ai, "image_path": img_path or ""})
-        self._current_chat_id = save_chat_session(self._current_chat_id, self.history)
+        try:
+            self._current_chat_id = save_chat_session(self._current_chat_id, self.history)
 
-        cfg = load_ai_config()
-        pid = cfg.get("provider", "gemini")
-        model = cfg.get("models", {}).get(pid, "gemini-2.5-flash")
-        base_url = cfg.get("custom_base_url", "")
-        t_mode = cfg.get("thinking_mode", "normal")
-        ex_mode = cfg.get("execution_mode", "ai_and_tools")
-        api_key = get_api_key(pid)
-        sheet_ctx = self.context_provider() if callable(self.context_provider) else ""
+            cfg = load_ai_config()
+            pid = cfg.get("provider", "gemini")
+            model = cfg.get("models", {}).get(pid, "gemini-2.5-flash")
+            base_url = cfg.get("custom_base_url", "")
+            t_mode = cfg.get("thinking_mode", "normal")
+            ex_mode = cfg.get("execution_mode", "ai_and_tools")
+            api_key = get_api_key(pid)
+            sheet_ctx = self.context_provider() if callable(self.context_provider) else ""
 
-        self._set_busy(True, ("⏳ جاري التفكير..." if t_mode == "thinking" else "⚡ جاري الإرسال..."))
-        worker = AIChatWorker(
-            provider=pid, model=model, api_key=api_key, history=self.history,
-            base_url=base_url, lang=self.lang, thinking_mode=t_mode,
-            sheet_context=sheet_ctx, image_path=img_path,
-            execution_mode=ex_mode, editor_cls=self.editor_cls,
-            attachment_path=file_path, parent=self,
+            self._set_busy(True, ("⏳ جاري التفكير..." if t_mode == "thinking" else "⚡ جاري الإرسال..."))
+            worker = AIChatWorker(
+                provider=pid, model=model, api_key=api_key, history=self.history,
+                base_url=base_url, lang=self.lang, thinking_mode=t_mode,
+                sheet_context=sheet_ctx, image_path=img_path,
+                execution_mode=ex_mode, editor_cls=self.editor_cls,
+                attachment_path=file_path, parent=self,
+            )
+            self._worker = worker
+            worker.reply_ready.connect(self._on_reply_ready)
+            worker.error_occurred.connect(self._on_worker_error)
+            worker.finished.connect(self._on_worker_finished)
+            worker.start()
+            self._watchdog.start(self.WORKER_WATCHDOG_MS)
+        except Exception as exc:
+            self._worker = None
+            self._set_busy(False)
+            if self.history and self.history[-1].get("role") == "user":
+                self.history.pop()
+            self._append_bubble(
+                "error",
+                f"⚠️ تعذر بدء طلب المساعد: {exc}" if ar else f"⚠️ Could not start the assistant request: {exc}",
+                show_retry_btn=bool(self._last_request_payload),
+            )
+
+    def _on_watchdog_timeout(self) -> None:
+        w = self._worker
+        if w is None:
+            return
+        for sig_name in ("reply_ready", "error_occurred", "image_ready", "finished"):
+            sig = getattr(w, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
+        try:
+            w.cancel()
+        except Exception:
+            pass
+        self._worker = None
+        if w.isRunning():
+            self._detached_workers.append(w)
+            w.finished.connect(lambda wk=w: self._cleanup_detached_worker(wk))
+        self._set_busy(False)
+        if self._last_request_payload and self._last_request_payload.get("kind") == "chat":
+            if self.history and self.history[-1].get("role") == "user":
+                self.history.pop()
+        self._append_bubble(
+            "error",
+            "⏱️ تجاوز الطلب الوقت المسموح ولم يصل رد. جرّب مرة أخرى أو غيّر النموذج."
+            if self.lang == "ar" else "⏱️ The request exceeded the allowed time. Retry or switch models.",
+            show_retry_btn=bool(self._last_request_payload),
         )
-        self._worker = worker
-        worker.reply_ready.connect(self._on_reply_ready)
-        worker.error_occurred.connect(self._on_worker_error)
-        worker.finished.connect(self._on_worker_finished)
-        worker.start()
 
     def send_message(self) -> None:
         if self._worker is not None and self._worker.isRunning():
@@ -1597,6 +1645,20 @@ class AIChatPanel(QFrame):
         worker = self.sender() or self._worker
         if worker is not None and worker is not self._worker:
             return
+        try:
+            self._deliver_reply(raw_reply, worker)
+        except Exception as exc:
+            ar = (self.lang == "ar")
+            self._last_request_payload = None
+            if isinstance(raw_reply, str) and raw_reply.strip():
+                self._append_bubble("assistant", raw_reply.strip())
+            else:
+                self._append_bubble(
+                    "error",
+                    f"⚠️ تعذر عرض رد المساعد: {exc}" if ar else f"⚠️ Could not display the assistant reply: {exc}",
+                )
+
+    def _deliver_reply(self, raw_reply: str, worker) -> None:
         self._last_request_payload = None
 
         clean_text, actions, had_bad_json = _extract_text_actions_status(raw_reply)
@@ -1666,6 +1728,7 @@ class AIChatPanel(QFrame):
         self._show_web_search_result(self.sender() or self._worker)
 
     def _on_worker_finished(self) -> None:
+        self._watchdog.stop()
         finished_worker = self.sender()
         if finished_worker is not None:
             finished_worker.deleteLater()
@@ -1681,3 +1744,7 @@ class AIChatPanel(QFrame):
                     enable_gemini_fallback_ui(AIChatPanel)
             except ImportError:
                 pass
+        elif self._worker is not None and not self._worker.isRunning():
+            # عامل قديم انتهى بعد استبداله: لا نترك واجهة "جاري الإرسال" عالقة.
+            self._worker = None
+            self._set_busy(False)

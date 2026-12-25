@@ -14,6 +14,7 @@ import html
 import json
 import os
 import re
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -786,7 +787,7 @@ class AIChatPanel(QFrame):
     # إشارات توافق لمنع تكرار الحقن من الملحقات القديمة أثناء التحديث
     _web_search_ui_patched = True
     _has_builtin_pro_ui = True
-    WORKER_WATCHDOG_MS = 330000  # حماية أخيرة: لا تبقى الواجهة عالقة على "جاري الإرسال" أبداً
+    WORKER_WATCHDOG_MS = 450000  # حماية أخيرة: لا تبقى الواجهة عالقة على "جاري الإرسال" أبداً
 
     def __init__(self, theme: str = "pearl_day", lang: str = "ar", parent=None):
         super().__init__(parent)
@@ -816,6 +817,11 @@ class AIChatPanel(QFrame):
         self._watchdog = QTimer(self)
         self._watchdog.setSingleShot(True)
         self._watchdog.timeout.connect(self._on_watchdog_timeout)
+        self._busy_phase = ""
+        self._busy_started = 0.0
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(1000)
+        self._busy_timer.timeout.connect(self._update_busy_elapsed)
 
         self.setMinimumWidth(300)
         self._build_ui()
@@ -1073,8 +1079,10 @@ class AIChatPanel(QFrame):
         w = self._worker
         self._worker = None
         self._pending_image_prompt = None
+        self._busy_timer.stop()
+        self._busy_phase = ""
         if w is not None:
-            for sig_name in ("reply_ready", "error_occurred", "image_ready", "finished"):
+            for sig_name in ("reply_ready", "error_occurred", "image_ready", "finished", "progress"):
                 sig = getattr(w, sig_name, None)
                 if sig is not None:
                     try:
@@ -1413,7 +1421,7 @@ class AIChatPanel(QFrame):
         self._worker = None
         self._pending_image_prompt = None
         if w is not None:
-            for sig_name in ("reply_ready", "error_occurred", "image_ready", "finished"):
+            for sig_name in ("reply_ready", "error_occurred", "image_ready", "finished", "progress"):
                 sig = getattr(w, sig_name, None)
                 if sig is not None:
                     try:
@@ -1462,6 +1470,7 @@ class AIChatPanel(QFrame):
             self._worker = worker
             worker.reply_ready.connect(self._on_reply_ready)
             worker.error_occurred.connect(self._on_worker_error)
+            worker.progress.connect(self._on_worker_progress)
             worker.finished.connect(self._on_worker_finished)
             worker.start()
             self._watchdog.start(self.WORKER_WATCHDOG_MS)
@@ -1480,7 +1489,7 @@ class AIChatPanel(QFrame):
         w = self._worker
         if w is None:
             return
-        for sig_name in ("reply_ready", "error_occurred", "image_ready", "finished"):
+        for sig_name in ("reply_ready", "error_occurred", "image_ready", "finished", "progress"):
             sig = getattr(w, sig_name, None)
             if sig is not None:
                 try:
@@ -1608,6 +1617,21 @@ class AIChatPanel(QFrame):
         if auto_insert:
             self.insert_image_requested.emit(path)
 
+    def _update_busy_elapsed(self) -> None:
+        if not self._busy_phase:
+            return
+        secs = int(max(0.0, time.monotonic() - self._busy_started))
+        suffix = f" ({secs} ث)" if self.lang == "ar" else f" ({secs}s)"
+        self.thinking_lbl.setText(f"{self._busy_phase}{suffix}")
+
+    def _on_worker_progress(self, text: str) -> None:
+        if self.sender() is not None and self.sender() is not self._worker:
+            return
+        if self._worker is None or not self._busy_phase:
+            return
+        self._busy_phase = text
+        self._update_busy_elapsed()
+
     def _set_busy(self, busy: bool, status_text: str = "") -> None:
         ar = (self.lang == "ar")
         self.btn_send.setEnabled(True)
@@ -1617,12 +1641,18 @@ class AIChatPanel(QFrame):
             self.btn_send.setStyleSheet(
                 "background-color: #DC2626; color: #FFFFFF; border: none; border-radius: 17px; font-size: 14px; font-weight: bold;"
             )
+            self._busy_phase = status_text or ("⚡ جاري الإرسال..." if ar else "⚡ Sending...")
+            self._busy_started = time.monotonic()
+            self._update_busy_elapsed()
+            self._busy_timer.start()
         else:
             self.btn_send.setText("➤")
             self.btn_send.setToolTip("إرسال" if ar else "Send")
             self.btn_send.setStyleSheet("")
+            self._busy_timer.stop()
+            self._busy_phase = ""
 
-        if status_text:
+        if status_text and not busy:
             self.thinking_lbl.setText(status_text)
         self.thinking_lbl.setVisible(busy)
         if busy:
@@ -1728,13 +1758,17 @@ class AIChatPanel(QFrame):
         self._show_web_search_result(self.sender() or self._worker)
 
     def _on_worker_finished(self) -> None:
-        self._watchdog.stop()
         finished_worker = self.sender()
         if finished_worker is not None:
             finished_worker.deleteLater()
-        if finished_worker is None or finished_worker is self._worker:
-            self._worker = None
-            self._set_busy(False)
+        if finished_worker is not None and finished_worker is not self._worker and (self._worker is None or self._worker.isRunning()):
+            # عامل قديم انتهى بعد استبداله بطلب جديد: لا نلمس حالة الطلب الحالي.
+            return
+        was_current = finished_worker is None or finished_worker is self._worker
+        self._watchdog.stop()
+        self._worker = None
+        self._set_busy(False)
+        if was_current:
             if self._pending_image_prompt:
                 prompt = self._pending_image_prompt
                 self._pending_image_prompt = None
@@ -1744,7 +1778,3 @@ class AIChatPanel(QFrame):
                     enable_gemini_fallback_ui(AIChatPanel)
             except ImportError:
                 pass
-        elif self._worker is not None and not self._worker.isRunning():
-            # عامل قديم انتهى بعد استبداله: لا نترك واجهة "جاري الإرسال" عالقة.
-            self._worker = None
-            self._set_busy(False)

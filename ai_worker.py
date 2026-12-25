@@ -8,6 +8,7 @@ ai_worker.py
 """
 
 import base64
+import codecs
 import copy
 import datetime
 import html
@@ -43,6 +44,28 @@ MAX_HISTORY_TURNS = 12
 MAX_SINGLE_PDF_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_INLINE_BYTES = 20 * 1024 * 1024
 WALL_TIME_GRACE_SECONDS = 90  # حد إضافي فوق مهلة القراءة لضمان انتهاء أي طلب عالق
+STREAM_READ_TIMEOUT_SECONDS = 120  # مهلة القراءة بين أجزاء الرد المتدفق
+STREAM_WALL_LIMIT_SECONDS = 360  # حد زمني كلي للرد المتدفق (يشمل وقت تفكير النموذج)
+STREAM_PROVIDERS = frozenset({"openai", "openrouter", "deepseek", "groq", "mistral"})
+
+
+class _StreamInterrupted(Exception):
+    """انقطع رد المزود المتدفق بعد بدء وصول بيانات."""
+
+
+def _iter_response_chunks(resp):
+    """قراءة الأجزاء المتاحة فوراً دون انتظار اكتمال حجم ثابت (يمنع التعليق مع نبضات الإبقاء)."""
+    raw = getattr(resp, "raw", None)
+    if raw is not None and hasattr(raw, "read1"):
+        while True:
+            chunk = raw.read1(8192, decode_content=True)
+            if not chunk:
+                return
+            yield chunk
+    else:
+        for chunk in resp.iter_content(chunk_size=1024):
+            if chunk:
+                yield chunk
 
 _LIVE_VOICE_ACTIVE = False
 _IMAGE_GEN_MODE_ACTIVE = False
@@ -369,6 +392,7 @@ def _format_network_error_msg(provider: str, details: str, lang: str = "ar") -> 
 class AIChatWorker(QThread):
     reply_ready = Signal(str)
     error_occurred = Signal(str)
+    progress = Signal(str)
 
     def __init__(
         self,
@@ -408,6 +432,7 @@ class AIChatWorker(QThread):
         self.execution_mode = execution_mode
         self.editor_cls = editor_cls
         self._cancelled = False
+        self._last_progress_phase = ""
 
         if voice_path:
             self.voice_path = voice_path
@@ -504,6 +529,9 @@ class AIChatWorker(QThread):
                 raise ValueError("أرجع المزود رداً فارغاً." if self.lang == "ar" else "Empty response.")
             self.reply_ready.emit(reply.strip())
 
+        except _StreamInterrupted as e:
+            if not self._cancelled:
+                self.error_occurred.emit(str(e))
         except _CustomHttpError as e:
             if not self._cancelled:
                 self.error_occurred.emit(_format_http_error_msg(e.code, e.body, self.lang))
@@ -530,16 +558,213 @@ class AIChatWorker(QThread):
         """قراءة جسم الرد بحد زمني كلي حتى لا يعلق الطلب إذا أرسل الخادم نبضات إبقاء حياة."""
         parts: list[bytes] = []
         try:
-            for chunk in resp.iter_content(chunk_size=8192):
+            for chunk in _iter_response_chunks(resp):
                 if self._cancelled:
                     return b""
-                if chunk:
-                    parts.append(chunk)
+                parts.append(chunk)
                 if time.monotonic() > deadline:
                     raise TimeoutError("total request timed out")
         finally:
             resp.close()
         return b"".join(parts)
+
+    def _emit_progress(self, phase: str) -> None:
+        if phase == self._last_progress_phase or self._cancelled:
+            return
+        self._last_progress_phase = phase
+        labels = {
+            "waiting": ("⏳ في انتظار رد المزود...", "⏳ Waiting for the provider..."),
+            "thinking": ("⏳ جاري التفكير...", "⏳ Thinking..."),
+            "writing": ("✍️ جاري كتابة الرد...", "✍️ Writing the reply..."),
+        }
+        ar_text, en_text = labels.get(phase, labels["waiting"])
+        self.progress.emit(ar_text if self.lang == "ar" else en_text)
+
+    def _post_json_stream(self, url: str, payload: dict, headers: dict[str, str], timeout: int = STREAM_READ_TIMEOUT_SECONDS) -> dict:
+        """طلب OpenAI-compatible بتدفق SSE حتى لا يعلق الرد الطويل/البطيء بلا أي إشارة."""
+        sess = _get_http_session()
+        if sess is None:
+            return self._raw_post_json(url, payload, headers, timeout=timeout)
+        deadline = time.monotonic() + STREAM_WALL_LIMIT_SECONDS
+        received_any = False
+        ar = (self.lang == "ar")
+
+        def _attempt() -> dict:
+            nonlocal received_any
+            if self._cancelled:
+                return {}
+            received_any = False
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            finish_reason = ""
+            phase = "waiting"
+            read_timeout = max(STREAM_READ_TIMEOUT_SECONDS, int(timeout))
+            with sess.post(url, json=payload, headers=headers, timeout=(12, read_timeout), stream=True) as resp:
+                if resp.status_code >= 400:
+                    body = self._read_http_body(resp, min(deadline, time.monotonic() + 30))
+                    if self._cancelled:
+                        return {}
+                    raise _CustomHttpError(resp.status_code, body.decode("utf-8", errors="replace"))
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" not in content_type:
+                    # بعض الخوادم تتجاهل stream وتعيد JSON عادياً.
+                    raw = self._read_http_body(resp, deadline)
+                    if not raw:
+                        raise ValueError("Empty response body.")
+                    try:
+                        data = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError as exc:
+                        raise ValueError(f"Invalid JSON response: {raw[:160]!r}") from exc
+                    if not isinstance(data, dict):
+                        raise ValueError("Unexpected API response (expected a JSON object).")
+                    return data
+
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                buffer = ""
+                data_lines: list[str] = []
+                done = False
+
+                def handle_event(data_str: str) -> None:
+                    nonlocal finish_reason, phase, done, received_any
+                    if data_str.strip() == "[DONE]":
+                        done = True
+                        return
+                    try:
+                        event = json.loads(data_str)
+                    except ValueError:
+                        return
+                    if not isinstance(event, dict):
+                        return
+                    err = event.get("error")
+                    if err:
+                        if isinstance(err, dict):
+                            code = err.get("code")
+                            msg = err.get("message") or str(err)
+                            if code:
+                                msg = f"({code}) {msg}"
+                        else:
+                            msg = str(err)
+                        raise ValueError(("⚠️ خطأ من المزود: " if ar else "⚠️ Provider error: ") + msg)
+                    choices = event.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        return
+                    c0 = choices[0] if isinstance(choices[0], dict) else {}
+                    if c0.get("finish_reason"):
+                        finish_reason = str(c0["finish_reason"])
+                    delta = c0.get("delta")
+                    if not isinstance(delta, dict):
+                        delta = c0.get("message") if isinstance(c0.get("message"), dict) else {}
+                    if not delta:
+                        return
+                    c = delta.get("content")
+                    if isinstance(c, str) and c:
+                        content_parts.append(c)
+                        received_any = True
+                        phase = "writing"
+                    elif isinstance(c, list):
+                        for part in c:
+                            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                                content_parts.append(part["text"])
+                                received_any = True
+                                phase = "writing"
+                    for key in ("reasoning", "reasoning_content"):
+                        r = delta.get(key)
+                        if isinstance(r, str) and r:
+                            reasoning_parts.append(r)
+                            received_any = True
+                            if phase == "waiting":
+                                phase = "thinking"
+                    rd = delta.get("reasoning_details")
+                    if isinstance(rd, list):
+                        for item in rd:
+                            if not isinstance(item, dict):
+                                continue
+                            r = item.get("text") or item.get("summary") or ""
+                            if isinstance(r, str) and r:
+                                reasoning_parts.append(r)
+                                received_any = True
+                                if phase == "waiting":
+                                    phase = "thinking"
+
+                def process_line(line: str) -> None:
+                    nonlocal data_lines
+                    if line == "":
+                        if data_lines:
+                            handle_event("\n".join(data_lines))
+                            data_lines = []
+                        return
+                    if line.startswith(":"):
+                        return
+                    if line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip())
+
+                try:
+                    for chunk in _iter_response_chunks(resp):
+                        if self._cancelled:
+                            return {}
+                        received_any = True
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("total request timed out")
+                        buffer += decoder.decode(chunk, final=False)
+                        while "\n" in buffer:
+                            line, buffer = buffer.split("\n", 1)
+                            process_line(line.rstrip("\r"))
+                            if done:
+                                break
+                        if done:
+                            break
+                        self._emit_progress(phase)
+                    else:
+                        buffer += decoder.decode(b"", final=True)
+                        if buffer:
+                            process_line(buffer.rstrip("\r"))
+                    if data_lines and not self._cancelled:
+                        handle_event("\n".join(data_lines))
+                        data_lines = []
+                except (_CustomHttpError, TimeoutError, ValueError):
+                    raise
+                except Exception as exc:
+                    if self._cancelled:
+                        return {}
+                    if content_parts or reasoning_parts:
+                        raise _StreamInterrupted(
+                            "⚠️ انقطع الرد من المزود قبل اكتماله. جرّب مرة أخرى."
+                            if ar else "⚠️ The reply stream ended before completion. Please retry."
+                        ) from exc
+                    raise
+
+                if self._cancelled:
+                    return {}
+                if not content_parts and not reasoning_parts:
+                    if finish_reason == "length":
+                        raise ValueError(
+                            "⚠️ لم يكتب النموذج رداً: استهلك حد الطول في التفكير الداخلي. جرّب نموذجاً آخر أو أعد المحاولة."
+                            if ar else "⚠️ The model returned no text: its reasoning used the whole length budget. Try another model or retry."
+                        )
+                    raise ValueError("أرجع المزود رداً فارغاً." if ar else "Empty response.")
+                return {
+                    "choices": [{
+                        "message": {
+                            "content": "".join(content_parts),
+                            "reasoning_content": "".join(reasoning_parts),
+                        },
+                        "finish_reason": finish_reason,
+                    }]
+                }
+
+        def _retryable(exc: BaseException) -> bool:
+            if received_any:
+                return False
+            if HAS_REQUESTS and isinstance(exc, requests.exceptions.ReadTimeout):
+                return False
+            if isinstance(exc, (TimeoutError, socket.timeout)):
+                return False
+            code = getattr(exc, "code", None)
+            return code != 429 and (is_transient_error(exc) or code in RETRYABLE_HTTP)
+
+        return retry_call(
+            _attempt, attempts=3, cancelled=lambda: self._cancelled, retry_if=_retryable,
+        )
 
     def _raw_post_json(self, url: str, payload: dict, headers: dict[str, str], timeout: int = 60) -> dict:
         wall_limit = max(int(timeout), 1) + WALL_TIME_GRACE_SECONDS
@@ -768,7 +993,8 @@ class AIChatWorker(QThread):
             else:
                 messages.append({"role": msg["role"], "content": msg["content"]})
 
-        payload: dict = {"model": self.model, "messages": messages, "stream": False}
+        use_stream = self.provider in STREAM_PROVIDERS and HAS_REQUESTS
+        payload: dict = {"model": self.model, "messages": messages, "stream": bool(use_stream)}
         if self.provider == "custom":
             path = urllib.parse.urlsplit(url).path.rstrip("/")
             if path in {"/api/chat", "/api/generate"}:
@@ -793,7 +1019,10 @@ class AIChatWorker(QThread):
             headers["HTTP-Referer"] = "https://github.com/z44949447-star/Excle-pro"
             headers["X-Title"] = "SmartExcelPro"
 
-        data = self._post_json(url, payload, headers, timeout=timeout)
+        if use_stream:
+            data = self._post_json_stream(url, payload, headers, timeout=STREAM_READ_TIMEOUT_SECONDS)
+        else:
+            data = self._post_json(url, payload, headers, timeout=timeout)
         if self._cancelled:
             return ""
         return self._extract_text_from_response(data)

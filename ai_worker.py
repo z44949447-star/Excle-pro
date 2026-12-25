@@ -373,6 +373,15 @@ def _format_http_error_msg(code: int, body: str, lang: str = "ar") -> str:
         return f"💳 انتهى الرصيد أو تجاوزت حد الطلبات (429):\n{detail}" if ar else f"💳 Quota exceeded (429):\n{detail}"
     if code == 404:
         return f"🔍 الموديل أو الرابط غير موجود (404):\n{detail}" if ar else f"🔍 Not found (404):\n{detail}"
+    if code in (400, 413) and any(k in low for k in (
+        "context", "too many tokens", "maximum context", "token limit",
+        "payload too large", "request too large", "reduce the length",
+    )):
+        return (
+            "📄 الملف أو الرسالة أكبر من سعة النموذج الحالي. اختر نموذجاً بسعة أكبر، أو أرسل الملف على أجزاء، أو اختصر الرسالة."
+            if ar else
+            "📄 The file or message exceeds the current model's context size. Choose a larger-context model, split the file, or shorten the message."
+        )
     if code == 400:
         return f"⚠️ طلب غير مقبول (400):\n{detail}" if ar else f"⚠️ Bad request (400):\n{detail}"
     if code >= 500:

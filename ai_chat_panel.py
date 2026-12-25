@@ -69,6 +69,8 @@ except ImportError:
 
 
 _FENCE = "`" * 3
+MAX_ATTACHED_TEXT_CHARS = 500_000  # حد كبير يسمح بقراءة كتاب كامل تقريباً
+MAX_PDF_PAGES = 1500
 
 
 def _extract_text_actions_status(raw_reply: str) -> tuple[str, list[dict], bool]:
@@ -140,7 +142,7 @@ def _extract_docx_text(file_path: str) -> str:
                 vals = [cell.text.strip().replace("\n", " ") for cell in row.cells]
                 if any(vals):
                     parts.append(" | ".join(vals))
-        return "\n".join(parts)[:12000]
+        return "\n".join(parts)[:MAX_ATTACHED_TEXT_CHARS]
     except ImportError:
         pass
     except Exception:
@@ -172,7 +174,7 @@ def _extract_docx_text(file_path: str) -> str:
                         cells.append(c_txt)
                     if any(cells):
                         lines.append(" | ".join(cells))
-        return "\n".join(lines)[:12000]
+        return "\n".join(lines)[:MAX_ATTACHED_TEXT_CHARS]
     except Exception:
         return ""
 
@@ -183,23 +185,23 @@ def _extract_pdf_text(file_path: str) -> tuple[str, bool]:
             if mod_name == "fitz":
                 import fitz
                 with fitz.open(file_path) as doc:
-                    pages = [page.get_text("text") for page in doc[:25]]
-                return "\n".join(pages).strip()[:12000], True
+                    pages = [page.get_text("text") for page in doc[:MAX_PDF_PAGES]]
+                return "\n".join(pages).strip()[:MAX_ATTACHED_TEXT_CHARS], True
             if mod_name == "pypdf":
                 import pypdf
                 reader = pypdf.PdfReader(file_path)
-                pages = [(p.extract_text() or "") for p in reader.pages[:25]]
-                return "\n".join(pages).strip()[:12000], True
+                pages = [(p.extract_text() or "") for p in reader.pages[:MAX_PDF_PAGES]]
+                return "\n".join(pages).strip()[:MAX_ATTACHED_TEXT_CHARS], True
             if mod_name == "PyPDF2":
                 import PyPDF2
                 reader = PyPDF2.PdfReader(file_path)
-                pages = [(p.extract_text() or "") for p in reader.pages[:25]]
-                return "\n".join(pages).strip()[:12000], True
+                pages = [(p.extract_text() or "") for p in reader.pages[:MAX_PDF_PAGES]]
+                return "\n".join(pages).strip()[:MAX_ATTACHED_TEXT_CHARS], True
             if mod_name == "pdfplumber":
                 import pdfplumber
                 with pdfplumber.open(file_path) as pdf:
-                    pages = [(p.extract_text() or "") for p in pdf.pages[:25]]
-                return "\n".join(pages).strip()[:12000], True
+                    pages = [(p.extract_text() or "") for p in pdf.pages[:MAX_PDF_PAGES]]
+                return "\n".join(pages).strip()[:MAX_ATTACHED_TEXT_CHARS], True
         except ImportError:
             continue
         except Exception:
@@ -219,7 +221,10 @@ def read_attached_file_text(file_path: str) -> str:
     if low.endswith(".xlsx"):
         try:
             from fast_xlsx import workbook_to_text
-            fast_text = workbook_to_text(file_path)
+            fast_text = workbook_to_text(
+                file_path, max_sheets=20, max_rows=1000, max_cols=60,
+                max_chars=MAX_ATTACHED_TEXT_CHARS,
+            )
             if fast_text:
                 return fast_text
         except Exception:
@@ -228,23 +233,23 @@ def read_attached_file_text(file_path: str) -> str:
             import openpyxl
             wb = openpyxl.load_workbook(file_path, data_only=True)
             sections: list[str] = []
-            for sname in wb.sheetnames[:3]:
+            for sname in wb.sheetnames[:20]:
                 ws = wb[sname]
                 lines = []
-                for row in ws.iter_rows(max_row=80, max_col=20, values_only=True):
+                for row in ws.iter_rows(max_row=1000, max_col=60, values_only=True):
                     vals = ["" if v is None else str(v) for v in row]
                     if any(vals):
                         lines.append(" | ".join(vals))
                 if lines:
                     sections.append(f"[{sname}]\n" + "\n".join(lines))
-            return "\n\n".join(sections)[:12000]
+            return "\n\n".join(sections)[:MAX_ATTACHED_TEXT_CHARS]
         except Exception:
             return ""
     if low.endswith(".doc"):
         return ""
     try:
         with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
-            return f.read(12000)
+            return f.read(MAX_ATTACHED_TEXT_CHARS)
     except Exception:
         return ""
 

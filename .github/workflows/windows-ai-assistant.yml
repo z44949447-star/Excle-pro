@@ -45,15 +45,14 @@ jobs:
           git config user.email "ai-agent@https://github.com"
 
           if ($env:COMMENT_BODY.StartsWith("/plan")) {
-            aider --model openai/gpt-4o --chat-mode ask --yes --message "المهمة: $env:ISSUE_TITLE. الطلب: $env:COMMENT_BODY. حلل المشروع وضع خطة تقنية مفصلة بالخطوات والملفات المقترحة دون تعديل أي ملف." > response.txt
+            aider --model openai/gpt-4o --no-show-model-warnings --chat-mode ask --yes --message "المهمة: $env:ISSUE_TITLE. الطلب: $env:COMMENT_BODY. حلل المشروع وضع خطة تقنية مفصلة بالخطوات والملفات المقترحة دون تعديل أي ملف." > response.txt
             gh issue comment $env:ISSUE_NUMBER --body-file response.txt
           }
           else {
             $branchName = "ai-fix-issue-$env:ISSUE_NUMBER"
             git checkout -B $branchName
-            aider --model openai/gpt-4o --yes --message "المهمة: $env:ISSUE_TITLE. نفّذ أو أصلح التالي بدقة: $env:COMMENT_BODY"
+            aider --model openai/gpt-4o --no-show-model-warnings --yes --message "المهمة: $env:ISSUE_TITLE. نفّذ أو أصلح التالي بدقة: $env:COMMENT_BODY"
             git push -u origin $branchName --force
             gh pr create --title "AI Fix: $env:ISSUE_TITLE" --body "تم تنفيذ التعديلات بناءً على Issue #$env:ISSUE_NUMBER" --head $branchName --base main 2>$null
             gh issue comment $env:ISSUE_NUMBER --body "✅ تم تنفيذ التعديلات والإصلاحات على بيئة ويندوز السحابية ورفعها في الفرع ``$branchName``."
           }
-          
